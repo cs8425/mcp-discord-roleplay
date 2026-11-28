@@ -69,6 +69,7 @@ const (
 const (
 	SkipPolicy      = "policy"      // the config says skip for this kind
 	SkipUnsupported = "unsupported" // MCP has no block for it, or the mode is capped to zero
+	SkipFormat      = "format"      // the format is not on --media-inline-types; we read it from the bytes when we can
 	SkipTooBig      = "too_big"     // over the per-attachment cap, checked before fetching
 	SkipNoBudget    = "no_budget"   // this result's inline count/byte cap is used up
 	SkipSide        = "side"        // longest side exceeds --inline-max-side
@@ -343,7 +344,18 @@ func (s *Session) inline(a bus.Attachment) Handle {
 		s.log.Warn("media: inline read failed", "id", a.ID, "err", err.Error())
 		return skip(SkipError)
 	}
-	ct := pickMIME(a, raw)
+	ct, fromBytes := pickMIME(a, raw)
+	if !s.f.cfg.AllowsInlineMime(ct) {
+		// Not on the --media-inline-types list, so no content block: the format is
+		// the one thing the size caps cannot tell us about, and the model's API is
+		// the party that has to be able to read it. This runs after the bytes are in
+		// hand and before the counters, so a rejected file costs one fetch and none
+		// of this result's inline budget. It does not touch save, which is writing
+		// the file for a human or a tool to open later.
+		s.log.Debug("media: format not inlined", "id", a.ID, "kind", a.Kind, "mime", ct,
+			"from_bytes", fromBytes, "claimed", a.ContentType)
+		return skip(SkipFormat)
+	}
 	if a.Origin != bus.OriginEmoji {
 		s.inlined++ // emoji are counted elsewhere; see checkCaps
 	}
@@ -616,26 +628,54 @@ func skip(reason string) Handle {
 	return Handle{Media: MediaURL, Reason: reason, ContentIndex: -1}
 }
 
-// pickMIME decides what mimeType an inlined block carries. Discord's own
-// Content-Type wins; a placeholder octet-stream does not, because that is what
-// they say when they did not look.
-func pickMIME(a bus.Attachment, raw []byte) string {
-	ct := strings.TrimSpace(a.ContentType)
-	if ct != "" && ct != "application/octet-stream" {
+// pickMIME decides what mimeType an inlined block carries, and reports whether
+// the bytes themselves said so. The bytes win. Discord's Content-Type is a claim
+// about an upload; an inline block is a claim WE make to whatever API sits behind
+// the model, and a webp labelled image/png — or a png labelled image/webp, which
+// is the one that costs a session — is decided by the bytes, not by the label.
+//
+// stdlib's DetectContentType is the sniffer: it knows PNG, JPEG, GIF, BMP, WEBP
+// (VP8, VP8L and the extended header an animated file uses alike, because its
+// signature stops at "WEBPVP"), RIFF/WAVE, ID3 and OggS, in its first 512 bytes.
+// It does not know whether a picture moves, and since a model API shows the
+// first frame of a moving one rather than refusing it, that is not worth a
+// table of our own.
+//
+// What Discord claimed is the fallback, and a placeholder octet-stream does not
+// count, because that is what they say when they did not look. Everything goes
+// through config.CanonicalMIME, so the string the API reads and the string
+// --media-inline-types is compared against are spelled the same way.
+func pickMIME(a bus.Attachment, raw []byte) (string, bool) {
+	if ct := sniffedMIME(raw); ct != "" {
+		return ct, true
+	}
+	claimed := config.CanonicalMIME(a.ContentType)
+	if claimed != "" && claimed != "application/octet-stream" {
+		return claimed, false
+	}
+	if m := config.CanonicalMIME(mime.TypeByExtension(strings.ToLower(path.Ext(a.Filename)))); m != "" && m != "application/octet-stream" {
+		return m, false
+	}
+	if claimed != "" {
+		return claimed, false
+	}
+	return "application/octet-stream", false
+}
+
+// sniffedMIME is http.DetectContentType with its two "I have no idea" answers
+// turned into the empty string, so a caller can tell a detection from a guess:
+// octet-stream is that function's documented fallback, and text/plain is what it
+// answers for binary data that merely happens to look textual.
+func sniffedMIME(raw []byte) string {
+	if len(raw) == 0 {
+		return "" // DetectContentType's own answer for nothing at all
+	}
+	switch ct := config.CanonicalMIME(http.DetectContentType(raw)); ct {
+	case "", "application/octet-stream", "text/plain":
+		return ""
+	default:
 		return ct
 	}
-	if len(raw) > 0 {
-		if s := http.DetectContentType(raw); s != "" && s != "text/plain; charset=utf-8" {
-			return s
-		}
-	}
-	if m := mime.TypeByExtension(strings.ToLower(path.Ext(a.Filename))); m != "" {
-		return m
-	}
-	if ct != "" {
-		return ct
-	}
-	return "application/octet-stream"
 }
 
 func capMin(a, b int64) int64 {

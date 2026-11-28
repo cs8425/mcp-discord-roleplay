@@ -102,8 +102,8 @@ go build -o mcp-discord-roleplay .
 | `--token-env` | `DISCORD_TOKEN` | 只吃環境變數名，不吃字面值 |
 | `--agent` | `default` | queue ＋ ACL 的名稱空間 |
 | `--tool-prefix` | 空 | 接進自己會命名空間的 client 時常要 `dc_` |
-| `--config` | `routing.json` | 缺檔靜默跳过 |
-| `--env-file` | `.env` | 缺檔靜默跳过；`LoadDotEnv` 走 `os.Setenv` 且**不覆蓋**既有環境 |
+| `--config` | `routing.json` | 缺檔靜默跳過 |
+| `--env-file` | `.env` | 缺檔靜默跳過；`LoadDotEnv` 走 `os.Setenv` 且**不覆蓋**既有環境 |
 | `--transport` | `stdio` | `http` 還沒做（`--http-addr` 先佔位） |
 | `--no-message-content` | false | 見上一節：只管 IDENTIFY，不管 content 有無 |
 | `--nick-lookup` | `cache` | `cache`＝讀取側補作者暱稱（先查 state，miss 才補打一次並寫回）；`off`＝退回全域名、零 request |
@@ -116,6 +116,7 @@ go build -o mcp-discord-roleplay .
 | `--media-image`／`--media-video`／`--media-other`／`--media-audio` | `inline`／`skip`／`skip`／`skip` | 進件附件三段政策 `inline\|save\|skip`；`--media-emoji`／`--media-sticker` 可各自覆寫 |
 | `--media-out`／`--local-path`／`--media-keep`／`--media-max-mb` | `mcpdr-media`／derive／`168h`／`512` | `save` 的落點、告訴 agent 那個盤從哪裡看、開機清多舊、LRU 上限 |
 | `--inline-max-count`／`--inline-max-bytes-image`／`--inline-max-side`／`--inline-max-total-bytes` | `4`／`4MiB`／`1280`／`12MiB` | inlined 圖片的四道閘（我們**不縮圖**，太大就跳過）；emoji 不佔 `--inline-max-count` |
+| `--media-inline-types` | `png,jpeg,gif,ogg,opus,mpeg,mp3,wav` | 能內聯的**格式**白名單；比對的是**我們嗅前 512 bytes 決定的 mime**，不是 Discord 給的 `content_type`；不在清單 ⇒ `media:"url"`＋`reason:"format"`（**webp 預設不在**，見「跑起來會遇到的事」）；元素可寫 `image/png` 或 `png`；空清單＝永不給 bytes；寫錯啟動就報錯 |
 | `--file-root`（可重複）／`--no-file-root` | cwd／off | `send` 能讀的本地目錄；路徑是**相對這個 root** 的名字，經 `os.Root` 開 ⇒ `..` 想逃出 root 會擋（root 內可用），`~` 不展開 |
 | `--max-upload-bytes`／`--max-files-per-msg` | `8MiB`／`10` | 送出側 |
 | `--max-sends-per-min`／`--send-gap-ms`／`--breaker-errors`／`--send-retry-wait-ms` | `20`／`250`／`3`／`1500` | 預算、同頻道最小間距、連續 rate-limit 錯誤數→60s 斷路、願意自己等的最長 `retry_after` |
@@ -129,6 +130,7 @@ go build -o mcp-discord-roleplay .
 - **「連回來」不等於「那段沒漏」**。gateway 斷掉後能不能 resume 有一個窗口：實測 **32.6s 斷線可 resume（不漏）**、**128.6s 已經回不去（那段真的漏）**。漏掉的內容要用 `history` 補，`status` 的 `gateway` 欄位只告訴你現在連不連得上。
 - **bot 的線上狀態不判健康**。Discord 顯示「線上」不等於我們的 gateway 活著（反之亦然）；要健康就看 `status`，或看 log。
 - **上傳檔的 URL 會過期**（帶 `?ex=&is=&hm=` 簽名，約 24 小時），而 sticker／emoji 的 CDN URL 是永久的。⇒ `history` 只列 url；**圖要留，就趕快 `get`**（或把 `--media-image` 設 `save`）。
+- **不是所有圖都會真的變成圖**：格式是**我們自己嗅出來的**（讀前 512 bytes），不是信 Discord 寫的 `content_type`，而只有 `--media-inline-types` 上的格式才會以 bytes 進內容（預設 `png,jpeg,gif` ＋音訊容器）。**webp 出局**是一張 450×448、250 KB 的動態 webp 換來的：它過了全部尺寸與數量閘、base64 後 ≈334 KB **每一輪重送**，把整個 session 打成 400；而 attachment 那條 CDN **不轉檔**（同一個 URL 加 `?format=png`／`?quality=80`／`?width=256` 回的是同一份 bytes，副檔名換 `.png` 直接 404）⇒ 沒有「退成靜圖」這條路，不收最乾脆。被擋下的附件照樣有 `url`（與 `name`/`size`），只是 `media:"url"`＋`reason:"format"`；要收就啟動時加 `-media-inline-types=...,webp`。`save` 不受清單影響。
 - **作者的顯示名字**：群裡用暱稱（`tapris`）、DM 用全域名（Discord 本來就這麼給），兩側都帶 `author_id`——那才是唯一可靠的同一人身分。讀取側的暱稱是快取＋按需補打（`--nick-lookup`），所以大 guild 的第一頁可能慢一點（`api_ms` 會把這段算進去），而且**改過暱稱的人在下一次發訊息之前我們不會知道**（我們不訂閱 `GUILD_MEMBER_UPDATE`）。
 - **`poll` 空手回來有兩種**：真的閒置 ⇒ 只有 `reason`；有東西被擋 ⇒ 帶 `remaining` ＋ `waiting`（按閘門計數：`bot`／`mentions`／`target`／`channel`／`from`／`other_channel`）＋ `oldest_s`。`waiting` 只計這一次掃過的，所以可能小於 `remaining`——那是範圍，不是遺失。
 - **`poll` 一次只答一個頻道**（2026-11-22）：從佇列最老那則開始，把**同一頻道**的全收齊（照舊受 `limit`／`--poll-max-bytes` 節制），別的頻道的留給之後幾輪。答案頂層的 `target` 講的是這批訊息出自哪個對話（row 不再逐則帶 `target`／`dm`），而且可以直接餵回 `send`；沒有訊息的答案不帶 `target`。被留下的那些計進 `waiting` 的 `other_channel`，不丢不亂序。想自己選頻道就用現成的 `targets`，所以**沒有新旗標**。

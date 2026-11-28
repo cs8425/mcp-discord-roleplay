@@ -396,6 +396,7 @@ func (d *Deps) mediaSummary() map[string]any {
 		"inline_max_side":        cfg.InlineMaxSide,
 		"inline_max_count":       cfg.InlineMaxCount,
 		"inline_max_total_bytes": cfg.InlineMaxTotalBytes,
+		"inline_types":           cfg.MediaInlineTypes, // what survives the sniff; see --media-inline-types
 	}
 	// The fetcher is the only one who knows whether the cache directory really
 	// opened. save_enabled above is the intent; this is whether 'save' can be

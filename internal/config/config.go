@@ -49,6 +49,17 @@ const (
 	// thinking; writing those to disk for an agent that may never read them is
 	// the expensive mistake, so save gets its own ceiling beside inline's.
 	DefaultMediaSaveMaxBytes = 4 << 20
+
+	// DefaultMediaInlineTypes is the out-of-the-box allow-list for inlined bytes:
+	// the three image formats every model API reads (decided 2026-11-28, after an
+	// animated webp attachment — 250 KB of it — poisoned a whole session), plus the
+	// audio containers so that turning --media-audio=inline on does not need a
+	// second flag to be useful. webp is deliberately not in here: Discord's
+	// attachment CDN serves the uploaded file as it came and offers no static
+	// rendition to fall back on (measured the same day — ?format=png, ?quality= and
+	// ?width= all answer with the same bytes, and swapping the file extension is a
+	// 404), so an inline webp is a bet about the API behind the model.
+	DefaultMediaInlineTypes = "png,jpeg,gif,ogg,opus,mpeg,mp3,wav"
 )
 
 // MediaMode decides what happens to an inbound attachment.
@@ -165,6 +176,13 @@ type Config struct {
 	InlineMaxTotalBytes int
 	MediaSaveMaxBytes   int
 
+	// MediaInlineTypes is --media-inline-types, normalized at load time: lower
+	// case, trimmed, deduplicated, "jpg" folded into "jpeg". An entry is either a
+	// full mime type ("image/png") or a subtype alone ("png"), which matches that
+	// subtype under any top level type. Empty means no format may be inlined at
+	// all. See AllowsInlineMime.
+	MediaInlineTypes []string
+
 	// --- outbound files -------------------------------------------------------
 	FileRoots      []string // absolute, one per --file-root
 	MaxUploadBytes int
@@ -212,6 +230,7 @@ type Config struct {
 	// raw flag values kept private so the public surface stays tidy
 	mImage, mAudio, mVideo, mOther string
 	mSticker                       string
+	mInlineTypes                   string
 	rawRoots                       []string
 
 	// toggles
@@ -292,6 +311,8 @@ func Load(args []string) (*Config, error) {
 	fs.IntVar(&c.InlineMaxCount, "inline-max-count", 4, "max inlined attachments per tool result (-1 = no limit, 0 = inline off)")
 	fs.IntVar(&c.InlineMaxTotalBytes, "inline-max-total-bytes", 12<<20, "max raw bytes inlined per tool result (-1 = no limit, 0 = inline off)")
 	fs.IntVar(&c.MediaSaveMaxBytes, "media-save-max-bytes", DefaultMediaSaveMaxBytes, "max raw bytes per saved attachment; Discord allows ~200 MB and people attach them casually (-1 = no limit, 0 = save off)")
+	fs.StringVar(&c.mInlineTypes, "media-inline-types", DefaultMediaInlineTypes,
+		"comma-separated formats that may be handed over as inlined bytes; the file is sniffed and compared, so --media-image=inline still leaves a webp as a URL (an entry is a full type like image/png or a subtype like png; empty = never inline bytes)")
 
 	fs.Var(&roots, "file-root", "directory send may read files from, absolute or relative to the cwd; attachment paths are named inside it (a leading '/' just means that root; the name is cleaned, so a '..' inside resolves and only one that would leave is refused, as is '~'), opened through os.Root (repeatable; do not use '/')")
 	fs.BoolVar(&c.NoFileRoot, "no-file-root", false, "forbid reading any local file in send")
@@ -472,6 +493,15 @@ func (c *Config) finalize() error {
 	default:
 		return fmt.Errorf("nick-lookup: invalid value %q (want cache|off)", c.NickLookup)
 	}
+
+	// 3d. the inline format allow-list. Normalized here so the media code compares
+	// strings it did not have to clean, and so a typo in the flag is an error at
+	// startup rather than a picture that never arrives.
+	inlineTypes, terr := parseInlineTypes(c.mInlineTypes)
+	if terr != nil {
+		return terr
+	}
+	c.MediaInlineTypes = inlineTypes
 
 	// 4. write-side paths
 	var err error
@@ -779,6 +809,100 @@ func (c *Config) CanInline() bool {
 		!Disabled(c.InlineMaxSide)
 }
 
+// AllowsInlineMime reports whether bytes of this format may be handed over as an
+// MCP content block. What is compared is the format we determined ourselves —
+// media.pickMIME sniffs the bytes and only falls back to Discord's Content-Type
+// when the sniff recognizes nothing — so an entry here is a statement about
+// files, not about what a CDN header claims them to be.
+//
+// An entry may be a full type ("image/png") or a subtype alone ("png"), and a
+// subtype matches under whatever top level type it arrives at: that is how "ogg"
+// covers both audio/ogg and the application/ogg Discord gives a voice message.
+// An empty list allows nothing — the way to keep --media-image=inline and still
+// promise the agent no bytes.
+func (c *Config) AllowsInlineMime(mimeType string) bool {
+	m := CanonicalMIME(mimeType)
+	if m == "" {
+		return false
+	}
+	sub := m
+	if i := strings.IndexByte(m, '/'); i >= 0 {
+		sub = m[i+1:]
+	}
+	for _, want := range c.MediaInlineTypes {
+		if want == m || (want == sub && !strings.Contains(want, "/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// CanonicalMIME folds the spellings we do not want to think about twice: lower
+// case, parameters stripped, and the aliases that name the same bytes — bare
+// subtype included, so a --media-inline-types entry of "jpg" lands on the same
+// string a sniff produces. It runs on both sides of that comparison and on the
+// mimeType that goes into a content block, so "image/JPG", "image/pjpeg" and
+// "image/jpeg" are one thing to us and one thing to the API.
+func CanonicalMIME(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if i := strings.IndexByte(s, ';'); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	switch s {
+	case "image/jpg", "image/pjpeg", "jpg", "pjpeg":
+		return "image/jpeg"
+	case "image/x-png", "image/apng", "x-png", "apng":
+		return "image/png" // an APNG is a PNG container with an acTL chunk inside
+	case "audio/x-wav", "x-wav":
+		return "audio/wav"
+	case "audio/x-m4a", "x-m4a":
+		return "audio/mp4"
+	}
+	return s
+}
+
+// parseInlineTypes normalizes the flag into MediaInlineTypes. An empty value is
+// legal and means "no format at all", which is not the same thing as
+// --media-image=skip: the policy still runs and the attachment still reports its
+// metadata, it just never carries bytes.
+func parseInlineTypes(raw string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, tok := range strings.Split(raw, ",") {
+		if strings.Contains(tok, ";") {
+			return nil, fmt.Errorf("media-inline-types: invalid entry %q (a parameter list belongs in an HTTP header, not here; comma-separated)", tok)
+		}
+		t := CanonicalMIME(tok)
+		if t == "" {
+			continue
+		}
+		if strings.Count(t, "/") > 1 || !inlineTypeChars(t) {
+			return nil, fmt.Errorf("media-inline-types: invalid entry %q (want a mime type like image/png or a subtype like png, comma-separated)", tok)
+		}
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// inlineTypeChars accepts what a mime type is actually spelled with: letters,
+// digits, and the . + - that show up in registered names, plus one optional
+// slash. A space here means the flag was typed in a hurry.
+func inlineTypeChars(s string) bool {
+	for _, r := range s {
+		switch {
+		case r == '/', r == '.', r == '+', r == '-':
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Unlimited reports whether one of the cap flags means "no limit".
 func Unlimited(v int) bool { return v < 0 }
 
@@ -854,7 +978,7 @@ func (c *Config) Audit() map[string]any {
 		},
 		"inline": map[string]any{
 			"max_bytes_image": c.InlineMaxBytesImage, "max_side": c.InlineMaxSide,
-			"max_count": c.InlineMaxCount, "max_total_bytes": c.InlineMaxTotalBytes,
+			"max_count": c.InlineMaxCount, "max_total_bytes": c.InlineMaxTotalBytes, "types": c.MediaInlineTypes,
 		},
 		"file_roots":        c.FileRoots,
 		"max_upload_bytes":  c.MaxUploadBytes,

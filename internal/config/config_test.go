@@ -472,3 +472,59 @@ func TestMediaStickerFlag(t *testing.T) {
 		t.Error("AnySave() is false when only the sticker asks for save: the media root would never open")
 	}
 }
+
+// --media-inline-types is normalized once, at load, so the media code compares
+// strings without having to decide what a sloppy entry means. The list is a
+// decision rather than an accident: webp stayed out because an animated one cost
+// a whole session, and the audio containers stayed in because --media-audio=inline
+// should work without discovering a second flag.
+func TestMediaInlineTypesNormalization(t *testing.T) {
+	cfg, err := Load([]string{"-selftest", "-no-file-root", "-media-inline-types= JPG , image/png , image/PNG , jpg ,png,,"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// " JPG " and " jpg " fold into image/jpeg and dedupe against it, "image/PNG"
+	// dedupes against "image/png". The bare "png" is deliberately NOT treated as a
+	// duplicate of "image/png": an entry without a top level answers for anything
+	// the sniffer calls png, which is a looser statement rather than a repeated one.
+	if got, want := strings.Join(cfg.MediaInlineTypes, ","), "image/jpeg,image/png,png"; got != want {
+		t.Fatalf("MediaInlineTypes = %q, want %q (lower case, trimmed, deduplicated, aliases folded)", got, want)
+	}
+	for _, mime := range []string{"image/jpeg", "image/jpg", "png", "image/png; charset=x", "IMAGE/PNG"} {
+		if !cfg.AllowsInlineMime(mime) {
+			t.Errorf("AllowsInlineMime(%q) = false, want true", mime)
+		}
+	}
+	for _, mime := range []string{"image/webp", "", "application/octet-stream", "video/mp4"} {
+		if cfg.AllowsInlineMime(mime) {
+			t.Errorf("AllowsInlineMime(%q) = true, want false", mime)
+		}
+	}
+
+	def, err := Load([]string{"-selftest", "-no-file-root"})
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if def.AllowsInlineMime("image/webp") {
+		t.Errorf("webp must not be inlinable out of the box: %v", def.MediaInlineTypes)
+	}
+	for _, mime := range []string{"image/png", "image/jpeg", "image/gif", "audio/ogg", "application/ogg", "audio/mpeg", "audio/wav"} {
+		if !def.AllowsInlineMime(mime) {
+			t.Errorf("the default list lost %q: %v", mime, def.MediaInlineTypes)
+		}
+	}
+	// An empty list is legal and means "never put bytes on the wire".
+	empty, err := Load([]string{"-selftest", "-no-file-root", "-media-inline-types="})
+	if err != nil {
+		t.Fatalf("Load with an empty list: %v", err)
+	}
+	if len(empty.MediaInlineTypes) != 0 || empty.AllowsInlineMime("image/png") {
+		t.Errorf("empty list = %v, want nothing allowed", empty.MediaInlineTypes)
+	}
+	// A typo is an error at startup, not a picture that never arrives.
+	for _, bad := range []string{"png, web p", "png//gif", "png;gif"} {
+		if _, err := Load([]string{"-selftest", "-no-file-root", "-media-inline-types=" + bad}); err == nil {
+			t.Errorf("-media-inline-types=%q should be refused", bad)
+		}
+	}
+}
