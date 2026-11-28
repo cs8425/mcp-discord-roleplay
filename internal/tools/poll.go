@@ -152,6 +152,10 @@ type pollArgs struct {
 // the point: the budget is measured on the wire shape, and a field can be
 // dropped from the answer without touching the bookkeeping).
 //
+// Target and DM are the fields worth naming here: they never reach a row at all
+// (msgWire has no such key), they only carry a conversation's label from
+// buildMessage to the drain latch, which says it once on the envelope.
+//
 // It is a separate type from bus.Event on purpose too: bus.Event is shared
 // between agents and between polls (fan-out stores one pointer in several
 // queues), so anything computed per call — trimmed text, media verdict — must
@@ -842,12 +846,12 @@ func (st *drainState) want(d *Deps, p router.Principal, f *pollFilter) func(*bus
 			fitMessage(&m, st.budget, st)
 			cost = messageCost(m)
 		}
-		// The conversation is named once for the whole batch, on the envelope, so no
-		// row pays for a fact that cannot change inside this answer.
+		// The conversation is named once for the whole batch, on the envelope: msgWire
+		// has no target/dm, so no row pays for — or claims — a fact that cannot change
+		// inside this answer.
 		if st.chanLabel == "" {
 			st.chanLabel, st.chanDM = m.Target, m.DM
 		}
-		m.Target, m.DM = "", false
 		st.msgsOut = append(st.msgsOut, m)
 		st.kept = append(st.kept, e)
 		st.used += cost
@@ -1116,11 +1120,9 @@ type msgWire struct {
 	// poll roughly twenty bytes a message and buys the ability to follow up on a
 	// row whose attachment came back as a bare url.
 	ID           string      `json:"id,omitempty"`
-	Target       string      `json:"target,omitempty"`
 	Author       string      `json:"author"`
 	AuthorID     string      `json:"author_id,omitempty"`
 	Bot          bool        `json:"bot,omitempty"`
-	DM           bool        `json:"dm,omitempty"`
 	Ts           string      `json:"ts,omitempty"`
 	AgeS         float64     `json:"age_s,omitempty"`
 	Text         string      `json:"text,omitempty"`
@@ -1147,11 +1149,9 @@ type replyWire struct {
 func (m pollMessage) wire() msgWire {
 	out := msgWire{
 		ID:           m.ID,
-		Target:       m.Target,
 		Author:       m.From.Name,
 		AuthorID:     m.From.ID,
 		Bot:          m.From.Bot,
-		DM:           m.DM,
 		Ts:           m.Ts,
 		AgeS:         m.AgeS,
 		Text:         m.Text,

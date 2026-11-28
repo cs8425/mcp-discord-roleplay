@@ -236,9 +236,9 @@ func (d *Deps) handleHistory(ctx context.Context, call *mcp.Call) (*mcp.ToolResu
 	msgs := make([]pollMessage, 0, len(kept))
 	for _, ev := range kept {
 		m := d.buildMessage(p, ev)
-		m.AgeS = 0    // "since we saw it" is not a fact about a stored message
-		m.Target = "" // same channel on every row: the envelope says it once
-		m.DM = false  // and a REST message cannot know either; see readIsDM
+		m.AgeS = 0 // "since we saw it" is not a fact about a stored message. Which
+		// conversation this is does not belong on a row either: msgWire has no
+		// target/dm, the envelope says it once (see readIsDM for the dm half).
 		for j := range m.Attachments {
 			// Listed, not fetched. Same verdict word poll uses for "the policy
 			// declined this file", because the answer is the same either way.
@@ -462,9 +462,8 @@ func (d *Deps) handleGet(ctx context.Context, call *mcp.Call) (*mcp.ToolResult, 
 	}
 
 	m := d.buildMessage(p, ev)
-	m.AgeS = 0    // ditto: this row has a ts, and that is the whole truth
-	m.Target = "" // and the envelope says where it came from, once is enough
-	m.DM = false  // ditto, and it could not have known: REST omits guild_id
+	m.AgeS = 0 // ditto: this row has a ts, and that is the whole truth. Where it
+	// came from is not on the row either — msgWire has no target/dm; envelope.
 	msgs := []pollMessage{m}
 	kept := []*bus.Event{ev}
 	blocks, mnotes := d.applyMediaWith(ctx, msgs, kept, pick)
