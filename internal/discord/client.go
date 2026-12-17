@@ -85,6 +85,11 @@ type Client struct {
 	hub *bus.Hub
 	rt  *router.Router
 
+	// rtLive is the routing table installed by the file watcher, if any. Admission
+	// reads it through routing() so a reload cannot be seen half-applied, and the
+	// startup table stays as the fallback for a client nobody reloaded (tests).
+	rtLive atomic.Pointer[router.Router]
+
 	mu   sync.RWMutex
 	sess *discordgo.Session
 	snap Snapshot
@@ -158,12 +163,13 @@ func (c *Client) Start(ctx context.Context) error {
 		onResumed       func(*discordgo.Session, *discordgo.Resumed)       = c.onResumed
 		onDisconnect    func(*discordgo.Session, *discordgo.Disconnect)    = c.onDisconnect
 		onMessageCreate func(*discordgo.Session, *discordgo.MessageCreate) = c.onMessageCreate
+		onMessageUpdate func(*discordgo.Session, *discordgo.MessageUpdate) = c.onMessageUpdate
 		onChannelCreate func(*discordgo.Session, *discordgo.ChannelCreate) = c.onChannelCreate
 	)
 
 	discordgo.Logger = c.gatewayLog
 
-	for _, h := range []any{onReady, onResumed, onDisconnect, onMessageCreate, onChannelCreate} {
+	for _, h := range []any{onReady, onResumed, onDisconnect, onMessageCreate, onMessageUpdate, onChannelCreate} {
 		sess.AddHandler(h)
 	}
 
@@ -379,7 +385,7 @@ func (c *Client) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreat
 
 	// Who is allowed to read this? The event is then stored by reference in each
 	// of those agents' queues, so nothing may touch ev below this line.
-	aud := c.rt.Audience(ev.GuildID, ev.ChannelID, ev.DM, recipientIDs(ev))
+	aud := c.routing().Audience(ev.GuildID, ev.ChannelID, ev.DM, recipientIDs(ev))
 	if len(aud) == 0 {
 		c.log.Debug("event has no audience, dropped",
 			"channel", ev.ChannelID, "dm", ev.DM, "author", ev.Author.ID)
@@ -396,6 +402,83 @@ func (c *Client) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreat
 	c.log.Debug("event queued",
 		"agents", len(aud), "target", ev.Target, "author", ev.Author.Name,
 		"runes", len([]rune(ev.Text)), "attachments", len(ev.Attachments))
+}
+
+// onMessageUpdate answers MESSAGE_UPDATE: the words of a message that is already
+// sitting in an agent's queue changed under it. Without it the two read paths give
+// different answers to the same question — discord_history goes to REST and reports
+// the corrected sentence, poll reports the typo it was handed at MESSAGE_CREATE —
+// and the case it fixes is the ordinary one: somebody sends a line, then a second
+// one to fix it, while a poll is blocked or sitting in its settle window.
+//
+// The payload of MESSAGE_UPDATE is partial (only what changed, plus the ids), so
+// every field is merged rather than copied:
+//   - an update with no edited_timestamp is not an edit at all (a pin, a flag, a
+//     thread notice) and changes nothing here;
+//   - text is replaced only when the payload carries words, because content that
+//     was withheld (MessageContent off) and content that was emptied look identical
+//     to us, and a stale sentence is better than a blank one;
+//   - attachments and embeds are replaced only when the payload brought a non-empty
+//     list, for the same reason — wiping a file a caller is still waiting for is
+//     worse than still showing one that was just removed;
+//   - MentionsSelf is only ever set, never cleared: a mention gate closing by
+//     accident would make the message invisible to a mentions_only poll.
+//
+// A message a poll has already taken is out of the ring and is not patched, so the
+// answer in flight keeps the words it was given; that gap is what --poll-settle-ms
+// exists to shorten. Our own edited words never entered a queue in the first place.
+func (c *Client) onMessageUpdate(s *discordgo.Session, m *discordgo.MessageUpdate) {
+	if m == nil || m.Message == nil || c.hub == nil {
+		return
+	}
+	c.mu.Lock()
+	c.snap.LastEventAt = time.Now()
+	c.mu.Unlock()
+	// Only a real edit counts: Discord also uses MESSAGE_UPDATE for a pin, a flag or
+	// a thread, and those come without edited_timestamp. And the payload is PARTIAL, so
+	// the field is a *time.Time -- nil means "not sent" -- and dereferencing that blind
+	// is a panic in the gateway goroutine, not a false answer.
+	if m.EditedTimestamp == nil || m.EditedTimestamp.IsZero() {
+		return
+	}
+	// Normalized exactly the way a new message would be, so the text that reaches
+	// the caller has been through the same truncation and emoji-handle rewriting.
+	fresh := c.normalize(s, m.Message)
+	if fresh == nil || fresh.Author.Self || fresh.MessageID == "" {
+		return
+	}
+	n := c.hub.PatchMessage(m.ChannelID, m.ID, func(e *bus.Event) {
+		if fresh.Text != "" {
+			e.Text = fresh.Text
+			e.Truncated = fresh.Truncated
+		}
+		if len(fresh.Attachments) > 0 {
+			e.Attachments = fresh.Attachments
+		}
+		if len(fresh.Embeds) > 0 {
+			e.Embeds = fresh.Embeds
+		}
+		if fresh.MentionsSelf {
+			e.MentionsSelf = true
+		}
+	})
+	c.log.Debug("message edited", "channel", m.ChannelID, "message", m.ID,
+		"queues", n, "runes", len([]rune(fresh.Text)), "attachments", len(fresh.Attachments))
+}
+
+// SetRouter installs a freshly parsed routing table. Nothing here is derived from
+// the old one -- admission is decided per event -- so a swap needs no restart and
+// no quiescence. The one thing it cannot do is give a NEW agent a queue: those are
+// built at startup from the agent list, which is why the watcher warns when that
+// set changes.
+func (c *Client) SetRouter(rt *router.Router) { c.rtLive.Store(rt) }
+
+// routing is the table in force for this event.
+func (c *Client) routing() *router.Router {
+	if p := c.rtLive.Load(); p != nil {
+		return p
+	}
+	return c.rt
 }
 
 func agentIDsOf(aud []router.AudienceEntry) []string {
@@ -494,15 +577,21 @@ func (c *Client) normalize(s *discordgo.Session, m *discordgo.Message) *bus.Even
 		if m.Member != nil && m.Member.Nick != "" {
 			name = m.Member.Nick
 		}
+		// A webhook is never a human, and Discord does not promise author.bot on a
+		// webhook message (a custom-named webhook's author object often omits it), so
+		// webhook_id has to set the flag itself -- otherwise a webhook post walks into
+		// poll as if somebody typed it. The two flags stay separate on the wire because
+		// a webhook's display name is chosen by whoever made the hook.
 		ev.Author = bus.Author{
-			ID:   m.Author.ID,
-			Name: name,
-			Tag:  m.Author.String(),
-			Bot:  m.Author.Bot,
-			Self: m.Author.ID != "" && m.Author.ID == selfID,
+			ID:      m.Author.ID,
+			Name:    name,
+			Tag:     m.Author.String(),
+			Bot:     m.Author.Bot || m.WebhookID != "",
+			Webhook: m.WebhookID != "",
+			Self:    m.Author.ID != "" && m.Author.ID == selfID,
 		}
 	} else if m.WebhookID != "" {
-		ev.Author = bus.Author{ID: m.WebhookID, Name: "webhook", Bot: true}
+		ev.Author = bus.Author{ID: m.WebhookID, Name: "webhook", Bot: true, Webhook: true}
 	} else {
 		ev.Author = bus.Author{ID: "?", Name: "?"}
 	}

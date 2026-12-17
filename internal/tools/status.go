@@ -161,7 +161,7 @@ func (d *Deps) statusWireOf(p router.Principal) statusWire {
 // invite a failure. It stays visible in routing.json, the debug log and selftest.
 // A rule this agent may neither read nor write is left out of both lists.
 func (d *Deps) targetAliases(p router.Principal) (writable, readOnly []string) {
-	for _, ru := range d.Router.Targets(p) {
+	for _, ru := range d.route().Targets(p) {
 		if ru.Wildcard {
 			continue
 		}
@@ -303,7 +303,8 @@ func (d *Deps) fullPanel(p router.Principal) map[string]any {
 		"limits": map[string]any{
 			"text_max_runes":         d.Cfg.TextMaxRunes,
 			"bus_capacity_per_agent": own.Capacity,
-			"poll_max_bytes":         d.Cfg.PollMaxBytes,
+			"poll_max_bytes":         d.Tune().PollMaxBytes,
+			"poll_settle_ms":         d.Tune().PollSettleMS,
 			"poll_default_wait_secs": d.Cfg.PollDefaultWait,
 			"poll_min_wait_secs":     d.Cfg.PollMinWait,
 			"poll_max_wait_secs":     d.Cfg.PollMaxWait,
@@ -315,7 +316,7 @@ func (d *Deps) fullPanel(p router.Principal) map[string]any {
 			"send_gap_ms":            d.Cfg.SendGapMS,
 			"unknown_channel":        d.Cfg.UnknownChannel,
 		},
-		"routing": d.Router.Summary(p),
+		"routing": d.route().Summary(p),
 
 		// --- meta -----------------------------------------------------------
 		"meta": map[string]any{

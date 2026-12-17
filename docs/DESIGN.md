@@ -8,6 +8,7 @@
 - 2026-11-19　**F-f：save 的檔名分兩家 ✅**（**上傳檔**留 `<8 hex>-<safe name>`：上傳是「說給某個 agent 聽的」，別的 agent 拿不到 URL，只剩猜檔名一條路，所以那個 per-process secret 前綴是真的隔閘；**emoji／貼圖**改成 `<id><ext>`、不加 token：id 本身就是公開的 CDN 位址，換到的是**跨重啟、跨 agent 都沿用同一個檔**（同張貼圖不再每次重啟重抓、也不再長孤兒）。副檔名沿用 ingress 給的那串（APNG 貼圖 ⇒ `861289848563957801.apng.png`）；同顯示名不同 id 的貼圖靠 id 分隔，不再靠 hash 幫忙。`wire` 上的 `name` 欄位不變，只有 `local_path` 的檔名換制；見 §5）
 - 2026-11-19　**F-4：滯留提示不再只發給空手 ✅**（`waiting`／`oldest_s` 原本**只在「一則都沒拿到」時才算**（`emptyHanded()` 是整個 repo 唯一的計算點），所以拿到 1 則、還有 2 則被 `targets` 擋住的 poll 只回 `remaining:2`：模型**看不出那 2 則是被誰擋的**，要嘛白呼、要嘛換 filter 試。閘門從「手上有沒有東西」改成「佇列裡有沒有東西」（`remaining > 0` 就同行），非空手那條路因此**開始算**這兩個數字（抽了顆 nil-safe 的 `oldestWaited(q)` 兩條路共用）。兩條語意釘進註解與工具描述：**`waiting` 只統計這一輪掃過且被擋下的** ⇒ 可小於 `remaining`（是 scope 不是遺失）；**`oldest_s` 是最老一筆的等待秒數、不區分被誰擋** ⇒ 與 `waiting` 不必對齊。`st.stopped` 那條「poll again right away」的 note 保留：它講的是**被額度切斷**，與被過濾是兩件事（`TestPollLimitCutLeavesWaitingOut` 釘住這個區別）。空佇列的成本不變（仍然只有 `reason` 一個 key）；見 §3）
 - 2026-11-22　**一次一頻道：poll 不再混著兩個對話回 ✅**（用戶觀察：一批 `messages` 裡交錯兩個頻道，LLM 容易回錯那一半 ⇒ 門閂放進 `want`：**從佇列最老那則開始，把同一頻道的全收齊**（照舊受 `limit`／`--poll-max-bytes` 節制），別頻道的**留在原位**給下幾輪。用的是 `bus.Skip` 不是 `Stop`（Stop 連同頻道排在後面的也一起擋住），`bus` 零改動。因此 `target` 與 `dm` **從 row 搬到 envelope**（每則少付 ~35 B，與 `history`／`get` 同形），沒訊息的答案不帶 `target`（沒有批次可命名）；逃生口是現成的 `targets:["<alias>"]` ⇒ **不加旗標**。比身份用**正規化 target**（`pollChannelKey`：`channel:<id>`／`dm:<peer>`）而不是 row 上那個 per-principal 標籤，否則同一頻道被兩個 alias 切成兩批；滯留者進 `waiting` 新類別 `other_channel`（計數器是通用的 ⇒ 渲染零改動）。單測 7 條 `poll_channel_test.go`＋`TestPollLabelsTargetWithCallerAlias` 改寫成兩輪；見 §3）
+- 2026-11-28　**routing.json 熱重載 ＋ `settings` ＋ poll settle 窗 ＋ per-target bot／webhook 白名單 ＋ `MESSAGE_UPDATE` ✅**（user 五問一次做完，詳 §2／§3／§8）：① `--routing-reload`（預設 `5s`，`0`＝關，`<1s` 報錯）＋新檔 `reloader.go`：sha256 比**內容**（不用 mtime）、變了才 `LoadRouting`＋重組 Router，**一次 pointer swap** 進 `tools.Deps` 與 `discord.Client`（`SetRouter`／`SetTuning`）；壞檔 ⇒ log `Error`＋**沿用舊表**，同一份壞內容只抱怨一次；`router.New` 簽名不變 ⇒ main 與既有測試零改動。② routing 檔新增 `settings` 稀疏覆寫（`poll_settle_ms`／`poll_max_bytes`／`reply_max_bytes`／`history_max_bytes`／`channels_max_bytes`）→ `Config.Tuning` 不可變快照；**新增 agent 要重啟**（queue 開機建，集合變了會 `Warn`）。③ `--poll-settle-ms` 預設 **1200**：已有訊息時 `RequeueFront` 放回＋等一扇窗＋重新 drain ⇒「補一句」進同一批；一問只等一次、撞到 `limit`／額度不等、窗被 `max_wait` 剩餘夾住；`settled_ms` 只進 debug log。④ target `bots`／`webhooks`（預設 off）＋ ref 同名兩欄雙向覆寫（`Grant` 多兩 bit）；`bus.Author.Webhook` 新欄；normalize 補舊洞（帶 author 的 webhook 從前被當純人類放行）；poll `ignore_bots` 改三態（缺席照 routing、`true` 全遮、`false` 全放行）；給模型的詞仍是單一 `waiting:"bot"`。⑤ `onMessageUpdate`：有 `edited_timestamp` 才算編輯、partial payload 合併式 patch（無 content 留舊句、附件/embeds 非空才換、`MentionsSelf` 只設不清）→ `Hub.PatchMessage` → 新 `Queue.Patch`（**copy-on-write**，因 Fanout 把同一指標塞進多條 queue）；**不做 `edited` 欄位**（user 裁）。另補一個缺口：`read action=channels` 的 row 現在帶 `alias`（無 rule 收養的頻道沒有）。測試：新 `internal/bus/patch_test.go`、`internal/config/settings_test.go`、`internal/router/bots_test.go`、`internal/tools/poll_settle_test.go`、`internal/discord/update_test.go`、`reloader_test.go`；⚠ `toolCfg` base args 加 `-poll-settle-ms=0`，否則既有 poll 測試每條多等 1.2s（settle 測試自己傳 250ms）。**尚未跑過 go test**（沙盒無 Go）。
 - 2026-11-28　**inline 前先嗅格式 ＋ `--media-inline-types` ✅**（起因是一張 450×448 的**動態 webp** 附件：它過了全部四道閘、base64 後 ≈334 KB 進 context、每輪重送，把整個 session 打成 400。所以「是不是要給 bytes」不再只看 Discord 給的 `content_type`：**我們自己 `http.DetectContentType` 嗅前 512 bytes**，只把清單上的格式（預設 `png,jpeg,gif` ＋音訊容器）內聯，其餘 `media:"url"`＋新 `reason:"format"`。webp **整族出局**的依據是量出來的：同一個 attachment URL 加 `?format=png`／`?quality=80`／`?width=256` 回的是**同一份位元組**、副檔名換 `.png`/`.gif` **404** ⇒ CDN 不轉檔，轉檔這條路從源頭就不存在。閘放在**讀完 bytes、動用額度之前** ⇒ 不收的格式不佔 `--inline-max-count`；`save` 不受清單影響。新詞表項、新旗標、新單測檔 `internal/media/inline_types_test.go`；見 §5.2）
 - ⚠ **`-race` 仍未跑過**（`go build` / `go vet` / `go test` 已由 user 驗證全綠）。驗證紀錄 → `_state/build-notes.md`。
 - 建置驗證由 user 執行（sandbox 內無 shell / 無 go）：見 `_state/build-notes.md`。
@@ -86,7 +87,7 @@ type Event struct {
     Kind string; Ts time.Time; Time string  // "message"（| "system"：已不進 ring，見下方 notice）；Time = Discord 原樣 ISO8601（帶時區偏移）
     Target string        // 內部座標：guild 頻道 "channel:<id>"、DM "dm:<peer>"（見下方 F-1 條）；poll 時再換成 agent 認的 alias
     GuildID, ChannelID, ChannelName string; DM bool
-    MessageID string; Author Author{ID,Name,Tag string; Bot,Self bool}   // Self 在 admission 就用掉了，不上線
+    MessageID string; Author Author{ID,Name,Tag string; Bot,Webhook,Self bool}   // Self 在 admission 就用掉了，不上線；Webhook＝這則是 integration 貼的（見 §3 bot／webhook 白名單）
     Text string; Truncated bool; MentionsSelf bool
     Attachments []Attachment{ID,Filename,ContentType,Kind string; Size,Width,Height int; DurationSecs float64; URL,ProxyURL string}
     Embeds []Embed{Type,Title,Description,URL string}; Extra map[string]string   // "peer"=DM 對方 ID 等雜項
@@ -99,15 +100,16 @@ type Event struct {
 - **貼圖與自訂 emoji 在正規化時補成 attachment**（`internal/discord/emoji.go`）：Discord 把這兩種訊息的內容放在 `content` 之外——貼圖在 `sticker_items`、自訂 emoji 只在文字裡留一個 `<:name:id>` 而**不附任何附件**（穿插在句子中間也一樣）——不補的話模型看到的是「一則沒有文字也沒有附件的訊息」。補完照樣走 §5 的政策；`bus.Attachment.Origin` 記住它是 `emoji` 還是 `sticker`（空＝Discord 傳來的上傳檔）。⚠ 這些是 `normalize` 造出來的，不是 Discord 給的，所以 `Size`/`Width`/`Height` 是 0
 - **DM 的座標就是 peer**（F-1，2026-11-19，user 裁「用 b 一次到位、統一正規化」）：`normalize()` 對 DM 一律把 `Target` 寫成 `dm:<peer-user-id>`（guild 頻道仍是 `channel:<id>`；`ChannelID` 永遠留 DM 頻道 id 給審計）。理由：routing 對 DM 的寫法本來就是 `dm:<對方 id>`（§8：`dm:` 後面的 snowflake 是**使用者**不是頻道），而頻道 id 對模型是不可猜的噪音——舊做法下 poll 交出 `target:"channel:<dm id>"`，要 `discord_send` 接得回去才算能圓，而 `--unknown-channel`／per-agent ACL／未來 `dm:*` 這種擴充一旦碰到三種寫法混用就容易搞混。現在**內部表示＝routing 表示＝LLM 表示**，poll 印出來的地址永遠可直接餵回 send（round-trip）。**peer 有備援**：優先 state cache 的 `dmPeer()`；miss（陌生人第一則、或我們不在的共同 guild）時退回 `Author.ID`——1:1 DM 的作者就是 peer，不是我們臆造的事實；`"?"`（無 author 也無 webhook）不造假 peer、`Target` 就留 `channel:<id>`。副作用：`eventTargets()` 會把同一個 `dm:<peer>` 收到兩次（`Target` 一條、DM 分支一條）⇒ 已去重。單測：`TestNormalizeDMTargetIsThePeer`、`TestNormalizeDMPeerFromMissingOrWebhookAuthor`、`TestEventTargetsDedupesCanonicalDMLabel`
 - ⚠️ **共用指標紅線**：`Push` 之後 Event 唯讀。任何 per-queue 的處理結果（M2b 的 `Media/LocalPath/ContentIndex`）只能放在 `tools` 的輸出結構（`pollAttachment`）；放進 `bus.Attachment` 會讓第二條 queue 讀到別的 agent 的值（例如 local_path 指向別人的檔）。已照此拆開，用型別讓編譯器擋死
+- **唯一的例外是 `Queue.Patch(channel, message, mutate)`（copy-on-write）**：它不碰傳進去的那個 Event，而是複製一份、改副本、換掉 ring 裡那個 slot，再回報有幾條 queue 被動到（`Hub.PatchMessage` 是跨 queue 的那層）。存在的理由只有一個：編輯過的那句話還在等人讀，而 Fanout 塞進多條 queue 的是同一個指標——直接改會改到某個 poll 這一刻正在讀的東西，`-race` 會正當地喊。已被取走的訊息不在 ring 上 ⇒ patch 不到，已經送出去的答案就維持它拿到手的字（settle 的窗就是為了縮小這個缺口，見 §3）
 - 醒來機制 `close(notify); notify = make(chan struct{})`（`sync.Cond` 無法配合 ctx/timer select）；`Push` 非阻塞
 - gateway handler 內只做正規化＋**非阻塞** append，絕不在 handler 呼叫 REST
 - `Drain(want)` 在鎖內跑 filter（`want` 必須是純計算，不得 I/O）；被 filter 掉／超出 limit／超出 byte 預算的，用 `RequeueFront` 原序放回，不丟
-- Intents（MVP）：`IntentsGuilds|IntentsGuildMessages|IntentsDirectMessages|IntentsMessageContent`（**Message Content 可用 `--no-message-content` 關掉**，見 §8）；Handlers：`MessageCreate/Ready/Disconnected/Resumed`
+- Intents（MVP）：`IntentsGuilds|IntentsGuildMessages|IntentsDirectMessages|IntentsMessageContent`（**Message Content 可用 `--no-message-content` 關掉**，見 §8）；Handlers：`MessageCreate/MessageUpdate/Ready/Disconnected/Resumed`（`MESSAGE_UPDATE` 不需要新 intent，它在 `GuildMessages` 裡面）
 
 ---
 
 ## 3. `discord_poll`（M2a 定稿）
-**語義**：從**呼叫者自己的 queue** 一次取走最多 `limit` 則、text 總量不超過 `--poll-max-bytes`（只算 `text` 欄位的 byte，見下方 byte 預算）的訊息，**取走就從 queue 消失**（drain 語意 = ack，不需要游標）；queue 空就掛住，**任何一則符合條件的新訊息抵達的瞬間立刻回傳**（不累積、不等安靜期），最長等 `max_wait(+jitter)` 秒。
+**語義**：從**呼叫者自己的 queue** 一次取走最多 `limit` 則、text 總量不超過 `--poll-max-bytes`（只算 `text` 欄位的 byte，見下方 byte 預算）的訊息，**取走就從 queue 消失**（drain 語意 = ack，不需要游標）；queue 空就掛住，**任何一則符合條件的新訊息抵達的瞬間立刻開始處理**；一旦手上有訊息，再等 `--poll-settle-ms`（預設 1200 ms，`0` 關掉）把「補一句」收進同一批，然後才回（見下方 settle），最長等 `max_wait(+jitter)` 秒。
 （同一瞬間連發的多則，因為是「一次讀光 queue 頭」，自然會包在同一包裡回。）
 
 ```json
@@ -163,6 +165,9 @@ envelope（`omitempty` 的欄位只在有意義時出現；下面把常見的都
 - `remaining`（**只在 >0 時出現**）＝ 佇列裡還留著幾則（**包含被這次 filter 拒掉的那些**，它就是 `Drain` 傳回的尾數） ⇒ 只有被截斷（`notes` 會講一聲）或被 filter 拒掉（`waiting` 講是哪幾類，**拿到訊息時也照給**）才值得立刻再呼一次。（舊版那個 `partial:true` 布林已退場，只進 log）
 - `dropped` 只在 >0 時出現：那是「沒人 poll 把 queue 擠爆、被覆蓋掉的舊訊息」，要直接告訴模型
 - **一次一頻道**（2026-11-22）：一問 poll 只答**一個對話**。門閂在 `drainState.want` 裡：第一筆收下的訊息把 `chanKey` 釘住，之後**正規化 target 不同**的就 `bus.Skip`（留在佇列、原序不動，等之後的 poll），因此 `remaining` 會更常非零、模型要多呼幾輪——這是代價，也是目的。額度（`limit`／`--poll-max-bytes`）在頻道**中間**切斷時，下一輪**仍是同一頻道**（`drainState` 每次嘗試新建 ⇒ 門閂跟著重置），所以「先講完一件事」不會被自己的預算打斷。`other_channel` 是唯一**不是呼叫者自己設定**的拒收類別（`waiting:"2 other_channel"`），Skip 只讓被跳的那筆往前移、不丢不亂序；防飢餓靠的是佇列本身（新訊息永遠排在尾巴，被跳過的不會被新來的插隊插到永遠拿不到）
+- **settle：收到之後再多等一扇窗**（2026-11-28，`--poll-settle-ms` 預設 1200，`0` 關掉，可經 routing.json `settings` 熱更）：user 的觀察是「蠻常發生第一句送出後，馬上送了第二句補充，但 LLM 已經拿著第一句去做事了」。做法：這一輪已經有訊息時，把整批 `RequeueFront` **放回佇列**、等一扇固定的窗、然後重新 drain ⇒ 窗內抵達的下一句**進同一批答案**（同一個 `target`、同一輪 budget）。三個刻意的邊界：① **一問只等一次**，不重-arm（否則忙碌的頻道可以被一路拖到 `max_wait`）；② **自己撞到 `limit` 或 byte 額度就不等**（`drainState.stopped`：下一呼本來就有東西拿，等了白花時間）；③ 窗長被 `max_wait` 剩餘時間夾住，不會超時。為什麼是「放回佇列」而不是「握在手上」：這樣編輯事件還找得到它（見下條），而 `-race` 不會看到我們改一個已交給別人的物件。窗長與實際等了多久（`settled_ms`）只進 debug log ⇒ 模型不需要知道有這扇窗。
+- **bot／webhook 白名單：誰的話值得進 context**（2026-11-28）：舊行為是全域 `ignore_bots:true` ⇒ 「只有某個頻道是 feed」這件事沒地方講。現在 target 有 `bots`／`webhooks` 兩個欄位（預設**皆 off**，因為一個頻道進 routing.json 的常態理由是「有人在那裡講話」），`agents[].targets` 的 ref 可用同兩欄**雙向**蓋過 target 預設（跟 `read`/`write` 同一套 `*bool` 語意）。為何分兩欄而不是一欄「非人類」：CI 通知幾乎都是 **webhook**，而另一隻 agent 講話是 **bot app**，想要後者不想要前者的設定很常見。`bus.Author` 因此多一個 `Webhook`，`normalize` 把 `Bot` 改成 `m.Author.Bot || m.WebhookID != ""`（補一個舊洞：帶 author 的 webhook 訊息從前兩邊都不記 ⇒ 被當成純人類放行）、`Webhook: m.WebhookID != ""`。poll 的 `ignore_bots` 是**三態**：缺席＝照 routing、`true`＝這一次全遮、`false`＝這一次全放行（呼叫者的裁定永遠贏）。對模型說話的詞不變：那還是 `waiting` 裡的 `bot`（對它而言是同一類「不是人講的」，分兩個詞只是多教一個它用不上的區分）。
+- **編輯（`MESSAGE_UPDATE`）**（2026-11-28）：第一句出去之後幾秒內修錯字是最常見的行為，而模型拿著舊句子就開始做事。事件**不需要新 intent**（藏在 `GuildMessages` 裡），但 payload 是 **partial**（discordgo `MessageUpdate{*Message; BeforeUpdate *Message}`，只帶變更的欄位）⇒ 只做**合併式** patch：有 `edited_timestamp` 才算編輯（釘選／flag／開 thread 也發這事件）、`content` 沒帶就留舊句（把等人讀的內容抹成空字串比留著舊句更糟）、附件與 embeds 只在非空時才換、`MentionsSelf` 只設不清（誤關提及閘會讓一則訊息對 `mentions_only` 消失）。落地是 `Hub.PatchMessage` ⇒ 見 §2 的 `Queue.Patch`（copy-on-write）。**不做 `edited` 欄位**（user 裁：「edited 不用管」）：模型要的是正確的字，不是「這句被改過」的metadata。已被取走的答案改不到，那段窗口正由 settle 縮小。
 - `target`（**在 envelope 上，不在 row 上**）標的是**這個 agent 認得的 alias**（`router.AliasForTarget` 在組裝時現算）；沒有 rule 收養它就留座標——DM 標 `dm:<peer>`（能直接回話的形式），其餘 `channel:<id>`。wildcard rule 的 alias（`dm:*` 的 `dms`）**不是地址**，所以也不拿去當前綴。同一個 Event 在兩條 queue 裡可以標不同名字，所以這個標籤只能長在呼叫者的答案裡、不能寫回 `bus.Event`；也因為一批只有一個對話，它不需要在每則重複（`dm:true` 同一理）。⚠ **比身份的不是這個標籤而是正規化 target**（見上一條）
 - 作者壓成一條字串 `author:"阿明"`，名字取的是 **Discord 自己會顯示的那個**：`Message.Member.Nick`（群內暱稱）優先，沒有才退回 `User.DisplayName()`（`global_name` → `username`）——只讀 `DisplayName()` 的話，操作者改了群內暱稱而 agent 永遠叫錯人。`bus.Author` 的 `tag`（舊式 discriminator）對回話沒有增量 ⇒ 進 log；空名字才退回 `tag`，不給匿名台詞。唯一的 ID 例外是 `author_id`（見下方判定三閘）：它過第②閘，因為 `discord_send` 的 `to` 吃 `dm:<ID>` ⇒ 沒有它，agent 無法回 DM 給「剛講話那個人」，只能用 routing 檔裡的 alias；`buildEvent` 的佔位 `"?` 不上線（回 `to:"dm:?"` 是個陷阱）。
 - **`reply_to`：A 回 B 時，row 要說得出「他是在回 B」**（2026-11-20，詳 §4.6）：`{"id","author","text"}`，`text` 只有頭 `--reply-max-bytes` 個 byte（預設 80、rune 邊界切）。只有 id（無 author、無 text）的含義是「我們手上就只有 id」：`referenced_message` 在 discordgo 是 `*Message`，「Discord 沒去抓」與「那則被刪了」壓成同一個 nil ⇒ **不猜**。`forwarded:true` 則是那句話**不是這個人在講**
@@ -170,7 +175,7 @@ envelope（`omitempty` 的欄位只在有意義時出現；下面把常見的都
 - **附件在輸出裡只有三種形態**（`policy` 不上線，只告訴模型你**拿到**了什麼）：`media:"base64"` + `content_index`（≥1：`content[0]` 是這段 JSON，圖 block 接在後面）／`media:"file"` + `local_path`（可直接餵 `discord_send` 的 `files[].path`）／`media:"url"` + `reason`（見 §5 詞表）。附件在線上只有 `name`（原 `filename`）、`kind`、`url`、`media`，加條件欄位 `duration_secs`（僅音訊／視訊，那是唯一的內容描述）／`reason`／`local_path`／`content_index`；`id`、`mime`、`size`、像素邊長、實際交付位元組數全進 log
 - **文字裡的佔位就是 content block 的索引**（詳 §5.1）：貼圖在 `text` 尾加 `[sticker:gaze]`；自訂 emoji 碼原地改寫成 `<:gaze:img@1>`（每則最多 8 種、依 id 去重；`a:` 前綴照 Discord 保留），**`img@N` 的 `N` 就是那一筆附件的 `content_index`**（一份答案只有一個編號）。block 地址要等 poll 組裝時才算得出來 ⇒ ingress 寫的只是暫存號，`relabelPlaceholders` 在 `applyMedia` 之後改定。**沒拿到 bytes 的 emoji 不佔號**，退回原始碼；佔位號也因此跟批次走。同一顆 emoji 出現兩次只下載一次、兩個佔位指同一個 N（重複本身也是資訊）。佔位在 `--text-max-runes` 截斷**之後**才追加，不會被切一半
 - **上線欄位的判定三閘**（往後新增欄位一律先過這三閘）：①要用它回話 ②要據它決定下一步 ③是敘事的必要輸入。ID、時間戳、位元組數、像素尺寸、alias 背後的真實頻道名都是「誰在何時算了什麼」⇒ 那是 log 與 `discord_status` 的活（完整面板約 90 個 key，現在只進 debug log 與 `--selftest`；`discord_status` 給模型的是 §7.1 那六個 key，所以便宜到每輪都能呼）。目前唯一的 ID 例外就是 `author_id`
-- 被搬走的欄位沒有蒸發：`-log-level=debug` 時 poll 打一條 `poll`（`agent`、`target`、`dm`（2026-11-22：這一批答的是哪個對話）、`waited_ms`、`max_wait`、`connected`、`self`、`count`、`remaining`、`partial`、`bytes`、`dropped`、`notes`、`result=`整個 wire），send 打一條 `send`（`agent`、`target`、`kind`、`channel_id`、`parts`、`message_ids`、`delivered`、`created_at`）。預設 log level 下兩者都被 `Enabled(Debug)` 守門 ⇒ 零成本
+- 被搬走的欄位沒有蒸發：`-log-level=debug` 時 poll 打一條 `poll`（`agent`、`target`、`dm`（2026-11-22：這一批答的是哪個對話）、`waited_ms`、`max_wait`、`connected`、`self`、`count`、`remaining`、`partial`、`bytes`、`settled_ms`（settle 窗實際等了多久，2026-11-28）、`dropped`、`notes`、`result=`整個 wire），send 打一條 `send`（`agent`、`target`、`kind`、`channel_id`、`parts`、`message_ids`、`delivered`、`created_at`）。預設 log level 下兩者都被 `Enabled(Debug)` 守門 ⇒ 零成本
 - **payload 的 JSON 不 escape HTML**（`jsonResult` 改用 `Encoder` ＋ `SetEscapeHTML(false)`）：Go 預設把 `<`／`>`／`&` 寫成六位元的 `\u003c`，而這份 payload 全是它們（佔位、`<@id>` 提及、CDN url 的 query）；payload 本身又是 envelope 裡的一個字串 ⇒ 那層 escape **多活一層**，只看一層的人讀到 `\u003c:gaze:img@1\u003e`，而且每個佔位在 `--poll-max-bytes` 那種緊預算下白燒十個 byte。transport（`mcptransport/server.go`、`stdio.go`）的 encoder 預設不動 ⇒ 影響面只有我們自己的 payload；由 `TestJSONResultKeepsAngleBracketsAndAmpersandsRaw` 釘住
 
 ---
@@ -439,11 +444,13 @@ type statusWire struct {
 | `DISCORD_TOKEN`（`--token-env` 指定變數名）| 必填；**只讀 env/file**，log redact，自動加 `"Bot "` |
 | `--agent` | `default` |
 | `--tool-prefix` | `""`（空＝工具就叫 `poll` / `send` / `status`）。註冊時才貼上去（`mcptransport.NewRegistry(prefix)`），工具自身宣告的是裸名；client 自己會加 namespace 時保持空即可。舉例給模型看的**文字**（description／error hint／`instructions()`）一律從同一個值組出來（`tools.ToolName` ＋ `Deps.toolStatus/toolPoll/toolSend`），所以換 prefix 不會留下叫錯名的幽靈工具；改動由 `TestProseNamesFollowToolPrefix` 釘住 |
-| `--config` | routing.json（見下） |
+| `--config` | routing.json（見下）；**內容可以熱更**，見下方「routing.json 的熱重載」 |
+| `--routing-reload` | `5s`。每這麼久 hash 一次 `--config` 的內容，變了就在**不重啟**的前提下換掉整張路由表與 `settings`；`0`＝只開機讀一次（舊行為）；`>0` 但 `<1s` 啟動報錯（那不是重載間距，是打錯字）|
 | `--transport` | `stdio`（`--http-addr` 127.0.0.1:8787、`--origin`、未來 `--auth` per-agent token） |
 | `--poll-min-wait / --poll-max-wait / --poll-default-wait / --poll-jitter-pct` | 5 / 600 / 45 / 15 |
 | `--bus-capacity` | 2000（**每個 agent 各一條**）|
 | `--poll-max-bytes` | `16384`（16 KiB；**只算各則 `text` 欄位的 byte 總和，不是 JSON 大小**，見 §3；`-1`＝不設上限，**`0` 報錯**；數字不做範圍管制，太小是自己找的）|
+| `--poll-settle-ms` | `1200`。poll 已經收到訊息後**再多等這幾毫秒**，把「補一句」收進同一批答案（見 §3 的 settle）；`0`＝收到就答。自己撞到 `limit`／額度、或 `max_wait` 沒剩多少時自動跳過不等。範圍 `[0,60000]`，更長只是把 poll 變成卡死 |
 | `--reply-max-bytes` | `80`。一則回覆裡那句「對方講的」最多幾個 byte 上線（見 §4.6）；`0`＝只留作者與 id、不給字，`-1`＝不裁；`< -1` 或 `> 1000` 啟動報錯（引用不該比整頁 history 還長）|
 | `--read-timeout` | `10s`。**讀取側**（`history`／`get`／`channels`）單次 REST 的截止時間；跟 `--media-*` 的 15s 下載預算互不相干。超時回 `cancelled`＋「timed out after …」，不是掛死 |
 | `--history-max-bytes` | `4000`。`history` **整個 response** 的額度（不是單條 text，那是 `--text-max-runes`）；超過從最舊一側整則丟＋註記；`-1`＝不設限，`0` 在 tools 層當作「用預設」（與 `--poll-max-bytes` 的 `0` 報錯不同，尚未統一）|
@@ -471,32 +478,47 @@ type statusWire struct {
 
  **路徑政策**（user 定案）：所有路徑參數（`--media-out` / `--log-file` / `--env-file` / `--config` / `--file-root`）一律**照原樣使用**——絕對路徑，或相對 process cwd。我們**不解析 `~`**（那是 shell 的事）、不查 `$HOME` / `$XDG_CACHE_HOME` / `$TMPDIR`、不把值改寫到別的地方；預設值也都是純檔名，所以沒設定就落在 cwd。唯一例外：`--file-root` 內部走 `filepath.Abs`，因為 chroot containment 要比對一致的目錄字串（這也正是「相對 = cwd」的實作）。附件的 `path` 是另一回事，見 §4.2：在 root 之內，開頭 `/` 等於那個 root。
 
-routing.json（未來多 agent 直接長在這裡）：
+routing.json（多 agent 與 per-target 政策都長在這裡）：
 ```json
-{"agents":[{"id":"a1","targets":["boss",{"alias":"dms","write":true}]}],
+{"agents":[{"id":"a1","targets":["boss",{"alias":"dms","write":true},{"alias":"feed","bots":false}]}],
  "targets":[
    {"alias":"boss","id":"channel:111222333","agent":"a1","read":true,"write":true,"name":"#rp-main"},
-   {"alias":"dms","id":"dm:*","read":true,"write":false}
+   {"alias":"dms","id":"dm:*","read":true,"write":false},
+   {"alias":"feed","id":"channel:555666777","read":true,"write":false,"bots":true,"webhooks":true,"name":"#ci-notifications"}
  ],
  "allow_channels":["boss","dm:888"],
  "deny_channels":["channel:999"],
- "unknown_channel":"ignore"}
+ "unknown_channel":"ignore",
+ "settings":{"poll_settle_ms":1200,"poll_max_bytes":16384}}
 ```
 
 分工（M2c 定案，三層不要混）：
-- `agents[].targets`＝**誰收到**（per-agent fan-out）。元素是**字串 alias**（沿用 target 自己的預設）或**物件** `{alias,read,write}`＝這個 agent 的**覆寫**，**可收緊也可放寬**。
+- `agents[].targets`＝**誰收到**（per-agent fan-out）。元素是**字串 alias**（沿用 target 自己的預設）或**物件** `{alias,read,write,bots,webhooks}`＝這個 agent 的**覆寫**，**可收緊也可放寬**。
 - target 上的 `read`/`write`＝**預設值**（不是上限）。理由：典型用法是「多數 agent 唯讀、只留一隻能寫」⇒ 預設方向必須 fail-closed。
 - `allow_channels`/`deny_channels`＝**這條規則存不存在**（全域）；`deny` 是絕對上限（連讀都擋），`--deny-channels=dm:*` 就是過去 `--allow-dm=false` 的意思。
 - **allow ∩ deny 同時命中** ⇒ 啟動 warning（`--selftest` 與 log 都看得到）＋ **deny 贏**。
 - fan-out 去重：一個 event 同時被 exact rule 與 wildcard 命中時，**每個 agent 各自挑它持有最具體的那條** ⇒ 不會收到兩份，也不會因為別隻 agent 聲明了 exact 而漏接。
 - wildcard 的 alias（例 `dms`）是**政策不是地址**：`discord_send` 拿它當 `to` 會回 `wildcard_target`；poll 也不會拿它當 `target` 標籤，改標 `dm:<peer>`。
+- target 的 `bots`／`webhooks`＝**這個頻道接不接非人類的話**（預設 off；CI 通知走 webhook、另一隻 agent 走 bot app，所以分兩欄），`agents[].targets` 的同名欄是 per-agent 覆寫。poll 帶 `ignore_bots` 時**呼叫者最大**（`true` 全遮、`false` 全放行）。完整語義見 §3。
+
+### routing.json 的熱重載（2026-11-28）
+
+改一個頻道的 id 或開一個新 target 不該要重啟整個 MCP server（重啟＝harness 那一側的 tool 全部斷線、context 丟）。`--routing-reload`（預設 `5s`）就是為這件事：每陣子 hash 一次 `--config` 的**內容**，變了才重載。
+
+- **hash 不是 mtime**：編輯器 save 兩次內容一樣 ⇒ 不重載；`cp -a`、rsync、git checkout 改了 mtime 但內容一樣 ⇒ 也不重載；反之 CI 只改一個 byte 就一定看得到。代價是每 5s 讀一次一個小檔（KB 級，實測可忽略）。
+- **壞檔留舊表**：熱重載的失敗面只有 `LoadRouting`（JSON 語法、未知欄位、`validate`）——換整張表是**一次 pointer swap**，所以沒有「半張新表半張舊表」這種狀態。解析失敗 ⇒ log 一條 `Error`、**沿用上一份好表**（不是停機），後果只是你這次改的東西沒生效。
+- **同一份壞檔只抱怨一次**：digest 記錄的是「看過的內容」，壞也算看過 ⇒ 不會每 5s 重複打同一條錯誤（那會淹掉 log）；下次內容真的變了才會再報。
+- **可熱更的**：整張路由表（targets、agents 的 read/write/bots/webhooks、allow/deny、`unknown_channel`）加上 `settings` 五個數字（`poll_settle_ms`／`poll_max_bytes`／`reply_max_bytes`／`history_max_bytes`／`channels_max_bytes`）。`settings` 是 routing 檔裡的**稀疏覆寫**：沒寫的欄位繼續用 CLI flag／預設值（見 `Config.Tuning`）。
+- **一定要重啟的**（這些在開機就澆住了，熱重載不假裝能換）：`--transport`／`--tool-prefix`（工具名字是註冊時貼的，換了等於換一批工具）、token 與 `--token-env`（gateway 連線）、`--bus-capacity`（queue 是開機按 agent 清單建的）、send limiter（速率桶不重建）、media 的 root 與 cap、log 的檔案與等級、intents、`--agent` 本身。
+- **新增／移除 agent 要重啟**：queue 是開機時照 agent 清單建的（上一條），所以熱重載只能換「誰能讀寫哪裡」，不能憑空變出一條新 queue。重載時如果 agent 集合變了會打一條 `Warn` 提醒你這件事（表照樣換，只是那隻新 agent 還不會收到東西）。
+- 重載成功的 log：`routing reloaded`（`targets`、`agents`、五個數字的現值、`settings_changed`）。舊的 poll 不會被打斷：它們手上是**開始時那份** router，下一呼才看到新表。
 
 安全：token 不落地 argv；發送 ACL；`os.Root` 沙箱（讀與 save 寫）；URL 下載解析後驗 IP（擋 private/link-local/localhost）；限流+斷路器；intents 最小化；README 寫「沒開 Message Content intent → content 為空字串」這個最常見的坑。
 
 ---
 
 ## 9. discordgo 要點（v0.29.0 核對過）
-`discordgo.New("Bot "+token)`（內建 State/Ratelimiter、自動重連、自動 retry 429）；`s.Intents = IntentsGuilds|IntentsGuildMessages|IntentsDirectMessages|IntentsMessageContent`；`AddHandler(MessageCreate/Ready/Disconnected/Resumed)`；`Open()/Close()`；
+`discordgo.New("Bot "+token)`（內建 State/Ratelimiter、自動重連、自動 retry 429）；`s.Intents = IntentsGuilds|IntentsGuildMessages|IntentsDirectMessages|IntentsMessageContent`；`AddHandler(MessageCreate/MessageUpdate/Ready/Disconnected/Resumed)`；`Open()/Close()`；
 `ChannelMessageSendComplex(ch,*MessageSend,...RequestOption)`、`MessageSend{Content,Embeds,TTS,Components,Files []*File,AllowedMentions,Reference,StickerIDs,Flags,Poll}`、`File{Name,ContentType,Reader}`、`ChannelMessages(ch,limit,before,after,around)`、`UserChannelCreate(recipientID)`、`ChannelTyping(ch)`、`ChannelMessageEdit/Delete`、thread 群（P2）、`UpdateStatusComplex`。
 **所有 REST 都吃 `WithContext(ctx)`**。型別以 v0.29.0 為準：`*MessageAttachment`（非舊名 `Attachment`）、`Embeds []*MessageEmbed`、`ChannelTypeGroupDM=3`（bot 收不到）。
 
@@ -531,7 +553,7 @@ bus（ring 覆蓋 dropped/Notify 不漏/Wake 不進 ring/Drain-RequeueFront 原�
 
 **測試資料紀律**（2026-11-19，user 裁）：真實的 **user／channel id 與帳號名不進 code**（一律用合成 snowflake，例如 `700000000000000001`），live 的真 id 只進 `_state/`；emoji／sticker 這類「內容 id」可留真值（反查不出身分，只暴露公開的 CDN 圖與 snowflake 的建立時間）。
 
-**回給模型的話一律英文**（2026-11-20，user 裁「能全部統一改英文嗎」）：`notes` 原本有 13 條是中文（`poll.go` 6、`read.go` 7），已全數翻成英文；工具描述與 `main.go`／`mcptransport` 本來就是英文，**剩下的中文只有程式註解、docs／`_state` 散文、以及測試 fixture 裡的假訊息內容**（「漢漢漢」是 rune 邊界的資料，不是文案）。契約用 `internal/tools/language_test.go` 釘住：掃本套件（package）所有非測試檔的字串字面量，出現 Han 字元就 fail（註解不掃，中文散文照舊）。**理由不是風格**：呼叫端是模型，同一個 agent 可能同時接好幾個 MCP server，回答它的語言不該隨哪個欄位而變。
+**回給模型的話一律英文**（2026-11-20，user 裁「能全部統一改英文嗎」）：`notes` 原本有 13 條是中文（`poll.go` 6、`read.go` 7），已全數翻成英文；工具描述與 `main.go`／`mcptransport` 本來就是英文，**剩下的中文只有 docs／`_state` 散文、以及測試 fixture 裡的假訊息內容**（「漢漢漢」是 rune 邊界的資料，不是文案）。⚠ **2026-11-28 追加裁定：程式註解也一律英文**（測試的**值**可以是中文；註解中引用 Discord 實名如 `一般` 那種是在引資料，留著）——`language_test.go` 只掃字串字面量、不掃註解 ⇒ 這條靠人工守。契約用 `internal/tools/language_test.go` 釘住：掃本套件（package）所有非測試檔的字串字面量，出現 Han 字元就 fail（註解不掃 ⇒ 註解與 docs 的語言靠人工守）。**理由不是風格**：呼叫端是模型，同一個 agent 可能同時接好幾個 MCP server，回答它的語言不該隨哪個欄位而變。
 
 **讀取側的 author 暱稱**（`internal/discord/nick_test.go`）：cache 命中零 request／miss 補打一次並**寫回 state**（寫回前要湊齊 `GuildID`＋`User.ID`，否則下次仍然找不到）／`Nick == ""` 是**答案**不是 miss（不重打）／一頁依 distinct author 去重且**失敗也去重**／`--nick-lookup=off` 零 state 讀零 request／DM 與「state 沒看過的頻道」不打／訊息自己帶 `member` 時不去猜／`rememberMember` 只在 `Nick != ""` 時寫（空字串不得抹掉 `GUILD_CREATE` 學來的）／gateway 與 REST **兩條路徑同名**（`TestGatewayAndReadPathAgreeOnTheNickname`）。
 

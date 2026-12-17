@@ -41,7 +41,11 @@ const routingJSON = `{
 
 func toolCfg(t *testing.T, extra ...string) *config.Config {
 	t.Helper()
-	args := append([]string{"-selftest", "-dry-run", "-config=" + filepath.Join(t.TempDir(), "absent.json")}, extra...)
+	// -poll-settle-ms=0 keeps the fixtures about their own subject: a poll that found
+	// a message answers at once instead of holding it through the follow-up window,
+	// which every timing-sensitive test here would otherwise pay for. The settle tests
+	// pass their own window.
+	args := append([]string{"-selftest", "-dry-run", "-poll-settle-ms=0", "-config=" + filepath.Join(t.TempDir(), "absent.json")}, extra...)
 	cfg, err := config.Load(args)
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)

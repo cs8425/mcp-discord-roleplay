@@ -374,7 +374,7 @@ func (d *Deps) routeSend(p router.Principal, ref string) (*router.Rule, string) 
 		}
 		r = last
 	}
-	return d.Router.SendTarget(p, r)
+	return d.route().SendTarget(p, r)
 }
 
 // channelFor gives the REST layer a channel id: direct for a channel, created on
@@ -455,7 +455,7 @@ func (d *Deps) targetList(reason string, p router.Principal) map[string]any {
 
 func (d *Deps) writableTargets(p router.Principal, limit int) []string {
 	out := make([]string, 0, limit)
-	for _, ru := range d.Router.Targets(p) {
+	for _, ru := range d.route().Targets(p) {
 		if !ru.Write || ru.Wildcard {
 			// A wildcard alias is not sendable as-is (it has no address), so
 			// suggesting it would only set the caller up for wildcard_target.

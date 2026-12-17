@@ -95,6 +95,26 @@ func (h *Hub) Fanout(e *Event, agents []string) int {
 	return n
 }
 
+// PatchMessage rewrites a message that is already queued — the answer to
+// MESSAGE_UPDATE, somebody fixing a typo. It reports how many agents' queues
+// changed: a queue that never received the message says nothing, and neither does
+// one that has already handed it to a poll (see Queue.Patch for the copy, and for
+// why an event in flight keeps the words it was given).
+func (h *Hub) PatchMessage(channelID, messageID string, mutate func(*Event)) int {
+	if h == nil || messageID == "" || mutate == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for _, q := range h.queues {
+		if q.Patch(channelID, messageID, mutate) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // WakeAll nudges every queue without storing anything (lifecycle notices:
 // "gateway ready", "session resumed", "disconnected; reconnecting"). A change
 // of gateway state is worth waking a blocked poll for — it can then answer

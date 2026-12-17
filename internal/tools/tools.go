@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mcp "mcptransport"
@@ -39,6 +40,15 @@ type Deps struct {
 	StartedAt  time.Time
 	Log        *slog.Logger // operator-facing bookkeeping; nil falls back to a sink
 
+	// rt and tune hold the hot-reloaded answers, swapping Router and the part of Cfg
+	// that routing.json's settings block may override. They are atomic because the
+	// watcher rewrites them while polls are reading: a call sees either the table it
+	// started with or the new one, never half of each. Both stay nil until a reload
+	// happens, which means "answer from the fields this Deps was built with" — so a
+	// test's Deps, or a main started with --routing-reload=0, needs no changes.
+	rt   atomic.Pointer[router.Router]
+	tune atomic.Pointer[config.Tuning]
+
 	toolNames []string // filled in by RegisterAll, reported by discord_status
 
 	// last maps an agent id to the target it most recently spoke to, which is
@@ -63,6 +73,46 @@ type Deps struct {
 	// nil means ask DC, which is what production does.
 	snapshot func() discord.Snapshot
 }
+
+// route is the routing table in force for this call: the reloaded one when the
+// watcher has installed one, the startup one otherwise.
+func (d *Deps) route() *router.Router {
+	if p := d.rt.Load(); p != nil {
+		return p
+	}
+	return d.Router
+}
+
+// hasRouter is the "can this build answer routing questions at all" check that
+// several handlers make before they resolve a target.
+func (d *Deps) hasRouter() bool { return d.route() != nil }
+
+// Tune is the budget and timing numbers in force for this call: the startup
+// configuration with routing.json's settings block applied on top, when the file
+// has one. Numbers read that way go through here rather than d.Cfg, so a reload
+// cannot change a budget underneath a poll that is mid-drain.
+func (d *Deps) Tune() config.Tuning {
+	if p := d.tune.Load(); p != nil {
+		return *p
+	}
+	if d.Cfg == nil {
+		return config.Tuning{}
+	}
+	// Nothing installed a snapshot (a hand-built Deps in a test): read the file's
+	// settings straight off the config, so the same rules apply either way.
+	var s *config.Settings
+	if d.Cfg.Routing != nil {
+		s = d.Cfg.Routing.Settings
+	}
+	return d.Cfg.Tuning(s)
+}
+
+// SetRouter installs a freshly parsed routing table. The old one is not touched,
+// so a call already answering finishes on the rules it resolved against.
+func (d *Deps) SetRouter(rt *router.Router) { d.rt.Store(rt) }
+
+// SetTuning installs the effective settings of the current routing file.
+func (d *Deps) SetTuning(t config.Tuning) { d.tune.Store(&t) }
 
 // gatewayUp is the only place that reads the connection state for an answer:
 // a poll that found nothing on a deaf socket says "disconnected" rather than

@@ -128,8 +128,11 @@ func pollTool(prefix string) *mcp.Tool {
 				},
 				"ignore_bots": {
 					Type: mcp.TypeBoolean,
-					Description: "Skip messages authored by bots (default true). This covers other bots and webhooks; " +
-						"this server's own messages are never queued, so they cannot echo back at you regardless of this flag.",
+					Description: "Skip messages authored by a bot or a webhook. Leave it out and the routing file decides per target " +
+						"(its \"bots\" and \"webhooks\" flags, which one agent's targets[] entry may override): a channel that exists to be " +
+						"read -- a CI feed, another bot's output -- says so, everywhere else bot chatter stays out of your way. " +
+						"Pass true to hide it even in a feed channel, false to ask for it even where the file keeps it down. " +
+						"This server's own messages are never queued, so they cannot echo back at you either way.",
 				},
 			},
 		},
@@ -279,12 +282,16 @@ func (d *Deps) handlePoll(ctx context.Context, call *mcp.Call) (*mcp.ToolResult,
 
 	start := time.Now()
 	connected := d.gatewayUp()
+	// One read of the live budgets per call, so a reload that lands in the middle
+	// of this drain cannot change the price of the messages half way through.
+	tune := d.Tune()
 
 	var (
 		msgs      []pollMessage
 		notes     []string
 		remaining int
 		used      int
+		settledMS int64
 	)
 
 	// st holds the current Drain attempt's budget accounting; it is declared out
@@ -302,7 +309,7 @@ func (d *Deps) handlePoll(ctx context.Context, call *mcp.Call) (*mcp.ToolResult,
 		// notices must not spend the budget of the pass that finds messages.
 		st = &drainState{
 			limit:  limit,
-			budget: d.Cfg.PollMaxBytes,
+			budget: tune.PollMaxBytes,
 		}
 		_, rem := q.Drain(st.want(d, p, f))
 		remaining = rem
@@ -314,6 +321,41 @@ func (d *Deps) handlePoll(ctx context.Context, call *mcp.Call) (*mcp.ToolResult,
 		msgs, used, notes = st.msgsOut, st.used, st.notes
 
 		if len(msgs) > 0 {
+			// Settle: the second sentence of a thought usually lands a beat after the
+			// first, and answering the first alone is how an agent replies to half of
+			// what somebody meant. One fixed window per call, never re-armed -- or a busy
+			// channel could hold the answer until max_wait.
+			//
+			// The batch goes back into the queue for the length of that window, which is
+			// what makes the wait do both jobs it is here for: what arrives in it joins
+			// the answer, and an edit landing in it finds a still-QUEUED event, so
+			// onMessageUpdate can correct the words we are about to quote -- an event held
+			// in our hands is off the ring and beyond reaching. Budget state is rebuilt for
+			// the real drain, so the limit and the byte budget are still spent once for the
+			// whole answer; the first pass was only a look at what is there.
+			if settle := d.settleWindow(start, deadline, st); settle > 0 {
+				q.RequeueFront(st.kept)
+				took := time.Now()
+				select {
+				case <-time.After(settle):
+				case <-ctx.Done():
+				case <-d.Stopping:
+				}
+				settledMS = durMS(time.Since(took))
+				st = &drainState{
+					limit:  limit,
+					budget: tune.PollMaxBytes,
+				}
+				_, rem := q.Drain(st.want(d, p, f))
+				remaining = rem
+				if len(st.msgsOut) == 0 {
+					// The window swallowed the batch -- a concurrent poll took it, or we
+					// were cancelled and have nothing left to answer. Keep waiting rather
+					// than return reason "messages" with no messages in it.
+					continue
+				}
+				msgs, used, notes = st.msgsOut, st.used, st.notes
+			}
 			break
 		}
 		select {
@@ -383,6 +425,7 @@ func (d *Deps) handlePoll(ctx context.Context, call *mcp.Call) (*mcp.ToolResult,
 		maxWait: waitS, connected: connected, self: self,
 		count: len(msgs), remaining: remaining, partial: st.stopped,
 		bytes: used, notes: notes, messages: msgs,
+		settled: settledMS,
 		dropped: queueDropped(q),
 		// F-4: the same two hints an empty answer gets. `waiting` covers only what
 		// this pass scanned, so it may honestly be smaller than `remaining`; that is
@@ -551,41 +594,49 @@ func reindex(handle string, n int) string {
 // --- filters ---------------------------------------------------------------
 
 type pollFilter struct {
-	targets    map[string]bool
-	kinds      map[string]bool // kinds opened by a wildcard rule ("dm:*", "channel:*")
-	channels   map[string]bool
-	from       map[string]bool
-	mentions   bool
-	ignoreBots bool
+	targets  map[string]bool
+	kinds    map[string]bool // kinds opened by a wildcard rule ("dm:*", "channel:*")
+	channels map[string]bool
+	from     map[string]bool
+	mentions bool
+
+	// ignoreBots is three-state: nil means the routing file answers per target.
+	ignoreBots *bool
+
+	// dep/principal are what the bot gate asks its routing question with: the
+	// answer is per (agent, channel), and only the Router knows it.
+	dep       *Deps
+	principal router.Principal
 }
 
 func (d *Deps) newFilter(p router.Principal, a *pollArgs) (*pollFilter, error) {
 	f := &pollFilter{
-		targets:    map[string]bool{},
-		kinds:      map[string]bool{},
-		channels:   map[string]bool{},
-		from:       map[string]bool{},
-		ignoreBots: true,
+		targets:   map[string]bool{},
+		kinds:     map[string]bool{},
+		channels:  map[string]bool{},
+		from:      map[string]bool{},
+		dep:       d,
+		principal: p,
 	}
 	if a.MentionsOnly != nil {
 		f.mentions = *a.MentionsOnly
 	}
 	if a.IgnoreBots != nil {
-		f.ignoreBots = *a.IgnoreBots
+		f.ignoreBots = a.IgnoreBots
 	}
 	for _, ref := range a.Targets {
 		s := strings.TrimSpace(ref)
 		if s == "" {
 			continue
 		}
-		ru, ok := d.Router.Resolve(s)
+		ru, ok := d.route().Resolve(s)
 		if !ok || ru.Kind == router.KindMe {
 			// Unknown alias: keep the literal so a raw canonical target
 			// ("channel:123") still works without routing.json.
 			f.targets[strings.ToLower(s)] = true
 			continue
 		}
-		if !d.Router.MayRead(p, ru) {
+		if !d.route().MayRead(p, ru) {
 			return nil, fmt.Errorf("target %q is read-only for this agent: it cannot be polled", ref)
 		}
 		if ru.Wildcard {
@@ -609,7 +660,7 @@ func (d *Deps) newFilter(p router.Principal, a *pollArgs) (*pollFilter, error) {
 		// Discord name is 一般 while our alias is test, so {"channels":["test"]}
 		// emptied the answer. Resolve it and register everything the answer could
 		// be addressed by; an unknown name still just stays a literal, as above.
-		if ru, ok := d.Router.Resolve(s); ok && !ru.Wildcard {
+		if ru, ok := d.route().Resolve(s); ok && !ru.Wildcard {
 			f.channels[channelKey(ru.Alias)] = true
 			f.channels[channelKey(ru.Target)] = true
 		}
@@ -701,12 +752,18 @@ func eventKind(e *bus.Event) string {
 // reject names the first gate that turns this event away, or "" when it passes.
 // The word it returns is what a caller sees in the `waiting` field of an empty
 // answer, so each name has to be something the model can act on: `bot`
-// (ignore_bots — other bots and webhooks), `mentions` (mentions_only), and
-// `target`/`channel`/`from` (this call narrowed the source itself). A self
-// message never reaches here any more: the gateway client does not queue our own
-// echo at all, because discord_send already handed it to the caller.
+// (non-human speech: another bot or a webhook, hidden unless the routing file
+// opened that target -- or unless this call asked either way), `mentions`
+// (mentions_only), and `target`/`channel`/`from` (this call narrowed the source
+// itself). A self message never reaches here any more: the gateway client does
+// not queue our own echo at all, because discord_send already handed it to the
+// caller.
 func (f *pollFilter) reject(e *bus.Event) string {
-	if f.ignoreBots && e.Author.Bot {
+	if f.ignoreBots != nil {
+		if *f.ignoreBots && (e.Author.Bot || e.Author.Webhook) {
+			return "bot"
+		}
+	} else if (e.Author.Bot || e.Author.Webhook) && !f.authorVisible(e) {
 		return "bot"
 	}
 	if f.mentions && !e.MentionsSelf {
@@ -761,6 +818,38 @@ func (f *pollFilter) reject(e *bus.Event) string {
 
 // keep is the yes/no view of reject, for callers that do not care which gate fired.
 func (f *pollFilter) keep(e *bus.Event) bool { return f.reject(e) == "" }
+
+// authorVisible answers the routing file's question about a non-human author: may
+// this caller see it in this channel? A webhook post is judged by the target's
+// `webhooks` bit and a bot app's message by `bots`, because they are two kinds of
+// noise -- the CI feed nobody wants to read is usually a webhook, and another
+// agent talking is usually a bot app. The agent's own targets[] override wins over
+// the target default in either direction, exactly like read/write. When no rule
+// owns the channel (an allow-listed stranger, a ring'd DM), the answer is no:
+// bot chatter is noise until somebody declares the channel a feed.
+func (f *pollFilter) authorVisible(e *bus.Event) bool {
+	if f.dep == nil || !f.dep.hasRouter() {
+		return false
+	}
+	// The same list of ids the gateway used when it decided whose queues this event
+	// belongs to (recipientIDs in the discord package): the peer of a DM plus the
+	// author itself, so the answer here cannot disagree with the routing decision
+	// that queued the message in the first place.
+	var recipients []string
+	if peer := e.Extra["peer"]; peer != "" {
+		recipients = append(recipients, peer)
+	}
+	if e.Author.ID != "" {
+		recipients = append(recipients, e.Author.ID)
+	}
+	rt := f.dep.route()
+	ru := rt.RuleForMessage(e.ChannelID, e.DM, recipients)
+	g := rt.GrantFor(f.principal, ru)
+	if e.Author.Webhook {
+		return g.Webhooks
+	}
+	return g.Bots
+}
 
 // --- budgeted drain --------------------------------------------------------
 
@@ -946,8 +1035,8 @@ func (st *drainState) renderHeld() string {
 // not an address -- it falls back to a concrete target id that discord_send
 // accepts unchanged: dm:<peer> for a DM, otherwise the event's own label.
 func (d *Deps) targetLabel(p router.Principal, e *bus.Event) string {
-	if d.Router != nil {
-		if alias := d.Router.AliasForTarget(p, eventTargets(e)...); alias != "" {
+	if rt := d.route(); rt != nil {
+		if alias := rt.AliasForTarget(p, eventTargets(e)...); alias != "" {
 			return alias
 		}
 	}
@@ -997,7 +1086,7 @@ func (d *Deps) buildMessage(p router.Principal, e *bus.Event) pollMessage {
 		// The event is shared and must stay whole; the cut happens on this call's
 		// copy, exactly like a trimmed text does.
 		copied := *m.Reply
-		copied.Text = cutRunes(copied.Text, d.Cfg.ReplyMaxBytes)
+		copied.Text = cutRunes(copied.Text, d.Tune().ReplyMaxBytes)
 		m.Reply = &copied
 	}
 	for _, a := range e.Attachments {
@@ -1123,6 +1212,7 @@ type msgWire struct {
 	Author       string      `json:"author"`
 	AuthorID     string      `json:"author_id,omitempty"`
 	Bot          bool        `json:"bot,omitempty"`
+	Webhook      bool        `json:"webhook,omitempty"`
 	Ts           string      `json:"ts,omitempty"`
 	AgeS         float64     `json:"age_s,omitempty"`
 	Text         string      `json:"text,omitempty"`
@@ -1152,6 +1242,7 @@ func (m pollMessage) wire() msgWire {
 		Author:       m.From.Name,
 		AuthorID:     m.From.ID,
 		Bot:          m.From.Bot,
+		Webhook:      m.From.Webhook,
 		Ts:           m.Ts,
 		AgeS:         m.AgeS,
 		Text:         m.Text,
@@ -1224,6 +1315,11 @@ type pollMeta struct {
 	// over. Both stay zero when the queue is empty.
 	waiting string
 	oldestS float64
+
+	// settled records the follow-up window this answer actually waited for, in ms.
+	// Log-only: it explains a slow poll to an operator, and the model has nothing to
+	// do with it.
+	settled int64
 
 	// channel and dm name the conversation the messages in this answer came from.
 	// They are only ever set on an answer that has messages: a batch is one
@@ -1354,13 +1450,37 @@ func (d *Deps) logPoll(m pollMeta) {
 	fields := []any{"agent", m.agent, "reason", m.reason, "target", m.channel, "dm", m.dm,
 		"waited_ms", m.waitedMS, "max_wait", m.maxWait, "connected", m.connected, "self", m.self,
 		"count", m.count, "remaining", m.remaining, "partial", m.partial,
-		"bytes", m.bytes, "dropped", m.dropped, "notes", len(m.notes)}
+		"bytes", m.bytes, "dropped", m.dropped, "notes", len(m.notes), "settled_ms", m.settled}
 	if m.count > 0 {
 		// The answer itself, so an operator can see what the model was handed
 		// without turning the wire back into a struct.
 		fields = append(fields, "result", wireMessages(m.messages))
 	}
 	lg.Debug("poll", fields...)
+}
+
+// settleWindow is how long an answer that already has messages waits for the
+// follow-up sentence, or 0 to answer now: the operator turned it off, this pass
+// already stopped on its own limit or byte budget (so the next poll has work and
+// waiting would buy nothing), or the caller's max_wait has no room left. The
+// window never outlives the deadline an empty-handed poll would have used. The
+// number comes from the live tuning, so routing.json's settings block can shorten
+// or extend it while we run.
+func (d *Deps) settleWindow(start time.Time, deadline time.Duration, st *drainState) time.Duration {
+	if st == nil || st.stopped {
+		return 0
+	}
+	settle := time.Duration(d.Tune().PollSettleMS) * time.Millisecond
+	if settle <= 0 {
+		return 0
+	}
+	if left := deadline - time.Since(start); left < settle {
+		settle = left
+	}
+	if settle <= 0 {
+		return 0
+	}
+	return settle
 }
 
 func queueDropped(q *bus.Queue) uint64 {

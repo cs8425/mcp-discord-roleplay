@@ -79,18 +79,22 @@ go build -o mcp-discord-roleplay .
 
 ```json
 {
-  "agents":  [ { "id": "default", "targets": ["boss", "ami", "log", "dms"] } ],
+  "agents":  [ { "id": "default", "targets": ["boss", "ami", "log", "dms", { "alias": "feed", "bots": false }] } ],
   "targets": [
     { "alias": "boss", "id": "channel:111222333444555666", "read": true, "write": true },
     { "alias": "log",  "id": "channel:333444555666777888", "read": true, "write": false },
+    { "alias": "feed", "id": "channel:555666777888999000", "name": "#ci", "read": true, "write": false, "bots": true, "webhooks": true },
     { "alias": "dms",  "id": "dm:*",                        "read": true, "write": false }
   ],
-  "unknown_channel": "ignore"
+  "unknown_channel": "ignore",
+  "settings": { "poll_settle_ms": 1200, "poll_max_bytes": 16384 }
 }
 ```
 
-- **`alias` 是模型要貼的東西**，`id` 是真身（`channel:<snowflake>` 或 `dm:<使用者 id>`）。`dm:*`／`channel:*` 是 wildcard，指的是一個**類**不是地址。
+- **`alias` 是模型要貼的東西**，`id` 是真身（`channel:<snowflake>` 或 `dm:<使用者 id>`）。`dm:*`／`channel:*` 是 wildcard，指的是一個**類**不是地址。`name` 是頻道的 Discord 實名：給 `channels` 那種「用名字講」的過濾器用，也出現在 `read action=channels` 的 row 上（那裡現在同時給 `alias`，模型才對得回來）。
 - **`read` 決定收不收得到、`write` 決定能不能 `send`**，兩邊預設都偏保守（`log` 那種「看得到但沒人回話」的頻道就 `read:true, write:false`）。per-agent 可覆寫全域預設。
+- **`bots`／`webhooks` 決定這個頻道接不接非人類的話**（2026-11-28，預設**皆 off**）：CI 通知走 webhook、另一隻 agent 走 bot app，所以是兩欄不是一欄；`agents[].targets` 的元素改寫成物件就能**只對某隻 agent** 放寬或收緊（跟 `read`/`write` 同一套語意，可放寬可收緊）。poll 的 `ignore_bots` 蓋過一切：不給＝照 routing、`true`＝全遮、`false`＝全放行。
+- **`settings` 是給「常調的幾個數字」用的熱更區塊**（`poll_settle_ms`／`poll_max_bytes`／`reply_max_bytes`／`history_max_bytes`／`channels_max_bytes`）：稀疏覆寫，沒寫的欄位繼續吃 CLI flag。整張表的內容由 `--routing-reload`（預設 `5s`）自動重載，**不用重啟**（新增／移除 agent 除外，見「跑起來會遇到的事」）。
 - `unknown_channel`：沒命中任何規則的頻道要 `ignore`（不進 queue）還是 `ring`（照進）。
 - **ACL 是在 admission 做的**：被 ACL 擋掉的訊息根本不會進 queue，所以 `history` 看得到它們、`poll` 看不到。
 - 真 id 只進 `routing.json` 與 `_state/`，**不寫死在 code 裡**（測試一律合成 snowflake）。
@@ -102,13 +106,15 @@ go build -o mcp-discord-roleplay .
 | `--token-env` | `DISCORD_TOKEN` | 只吃環境變數名，不吃字面值 |
 | `--agent` | `default` | queue ＋ ACL 的名稱空間 |
 | `--tool-prefix` | 空 | 接進自己會命名空間的 client 時常要 `dc_` |
-| `--config` | `routing.json` | 缺檔靜默跳過 |
+| `--config` | `routing.json` | 缺檔靜默跳過；**內容可熱更**（見下）|
+| `--routing-reload` | `5s` | 每這麼久 hash 一次 `--config` 的內容，變了就不重啟換掉整張路由表＋`settings`；`0`＝關掉；`<1s` 報錯 |
 | `--env-file` | `.env` | 缺檔靜默跳過；`LoadDotEnv` 走 `os.Setenv` 且**不覆蓋**既有環境 |
 | `--transport` | `stdio` | `http` 還沒做（`--http-addr` 先佔位） |
 | `--no-message-content` | false | 見上一節：只管 IDENTIFY，不管 content 有無 |
 | `--nick-lookup` | `cache` | `cache`＝讀取側補作者暱稱（先查 state，miss 才補打一次並寫回）；`off`＝退回全域名、零 request |
 | `--poll-min-wait`／`--poll-max-wait`／`--poll-default-wait` | 5／600／45 | `poll` 的 `max_wait` 合法區間與預設；只加**往後**的抖動（`--poll-jitter-pct=15`），不會縮到 client timeout 以下 |
 | `--poll-max-bytes` | `16384` | 一次 poll 的預算，**只算 `text` 與引用的 byte**（保險絲不是計費器）；`-1` 不設限 |
+| `--poll-settle-ms` | `1200` | 已經收到訊息後**再多等這幾 ms**，把「補一句」收進同一批（見下）；`0`＝收到就答；可在 routing.json 的 `settings` 熱更 |
 | `--reply-max-bytes` | `80` | 一則回覆裡「對方講的那句」開頭幾個 byte 上線；`0`＝只給作者與 id，`-1`＝不裁（見 DESIGN §4.6）|
 | `--bus-capacity` | `2000` | per-agent 佇列；滿了丢最舊的，`status` 的 `dropped` 會漲 |
 | `--history-max-bytes`／`--channels-max-bytes` | `4000`／`4000` | 整個 response 的額度；超過從**最舊**那端丢＋註記。LLM 不能自己調 |
@@ -133,8 +139,13 @@ go build -o mcp-discord-roleplay .
 - **不是所有圖都會真的變成圖**：格式是**我們自己嗅出來的**（讀前 512 bytes），不是信 Discord 寫的 `content_type`，而只有 `--media-inline-types` 上的格式才會以 bytes 進內容（預設 `png,jpeg,gif` ＋音訊容器）。**webp 出局**是一張 450×448、250 KB 的動態 webp 換來的：它過了全部尺寸與數量閘、base64 後 ≈334 KB **每一輪重送**，把整個 session 打成 400；而 attachment 那條 CDN **不轉檔**（同一個 URL 加 `?format=png`／`?quality=80`／`?width=256` 回的是同一份 bytes，副檔名換 `.png` 直接 404）⇒ 沒有「退成靜圖」這條路，不收最乾脆。被擋下的附件照樣有 `url`（與 `name`/`size`），只是 `media:"url"`＋`reason:"format"`；要收就啟動時加 `-media-inline-types=...,webp`。`save` 不受清單影響。
 - **作者的顯示名字**：群裡用暱稱（`tapris`）、DM 用全域名（Discord 本來就這麼給），兩側都帶 `author_id`——那才是唯一可靠的同一人身分。讀取側的暱稱是快取＋按需補打（`--nick-lookup`），所以大 guild 的第一頁可能慢一點（`api_ms` 會把這段算進去），而且**改過暱稱的人在下一次發訊息之前我們不會知道**（我們不訂閱 `GUILD_MEMBER_UPDATE`）。
 - **`poll` 空手回來有兩種**：真的閒置 ⇒ 只有 `reason`；有東西被擋 ⇒ 帶 `remaining` ＋ `waiting`（按閘門計數：`bot`／`mentions`／`target`／`channel`／`from`／`other_channel`）＋ `oldest_s`。`waiting` 只計這一次掃過的，所以可能小於 `remaining`——那是範圍，不是遺失。
+- **`poll` 會等你把話說完**（2026-11-28，`--poll-settle-ms` 預設 1200）：常見狀況是第一句才發、馬上補第二句，而模型已經拿著第一句去忙了。現在 poll 收到東西後會再多等一扇固定的窗，窗內的下一句**進同一批答案**（同一個 `target`）。三個邊界：一問只等一次（不會被忙碌頻道一路拖著）、自己撞到 `limit` 或 byte 額度就不等（下一呼本來就有東西）、窗長不會超過 `max_wait`。不想等就設 `0`；實際等了多久只進 debug log 的 `settled_ms`，答案裡看不到。
+- **別人修錯字，我們跟著改**（2026-11-28）：`MESSAGE_UPDATE` 現在會把還躺在佇列裡的那則訊息**原地換掉**（copy-on-write），所以 settle 窗內的一次編輯，模型讀到的是改後的句子。payload 是 partial ⇒ 只合併有傳的欄位：`content` 沒帶就留舊句（不會抹成空字串）、附件只在非空時才換。代價講清楚：已經送出去的答案不在佇列上了，那段窗口內改的字追不回來；不需要新 intent，也不新增 `edited` 欄位。
+- **bot 與 webhook 的話：預設不收，按頻道開**（2026-11-28）：舊行為是全域 `ignore_bots:true`，但「只有那個頻道是 feed」這件事沒地方講。現在 routing.json 的 target 有 `bots`／`webhooks` 兩欄（預設皆 off；CI 通知是 webhook、另一隻 agent 是 bot app，所以分開），`agents[].targets` 可用同兩欄**只對某隻 agent** 放寬或收緊。poll 的 `ignore_bots` 是**三態**：不給＝照 routing、`true`＝這一次全遮、`false`＝這一次全放行。對模型說話的詞不變（仍是 `waiting` 裡的 `bot`）。
 - **`poll` 一次只答一個頻道**（2026-11-22）：從佇列最老那則開始，把**同一頻道**的全收齊（照舊受 `limit`／`--poll-max-bytes` 節制），別的頻道的留給之後幾輪。答案頂層的 `target` 講的是這批訊息出自哪個對話（row 不再逐則帶 `target`／`dm`），而且可以直接餵回 `send`；沒有訊息的答案不帶 `target`。被留下的那些計進 `waiting` 的 `other_channel`，不丢不亂序。想自己選頻道就用現成的 `targets`，所以**沒有新旗標**。
+- **改 routing.json 不用重啟**（2026-11-28）：`--routing-reload`（預設 `5s`）每陣子比一次檔案**內容**的 hash，變了就換掉整張路由表與 `settings` 五個數字（`poll_settle_ms`／`poll_max_bytes`／`reply_max_bytes`／`history_max_bytes`／`channels_max_bytes`）；比的是內容不是 mtime，存兩次一樣的檔不會白重載。壞檔的處理是「log 一條 `Error` ＋ 沿用上一份好表」，同一份壞內容只抱怨一次。要重啟的仍是那幾樣：transport／`--tool-prefix`／token／`--bus-capacity`／send limiter／media root 與 cap／log／intents，以及**新增或移除 agent**（queue 是開機照 agent 清單建的；集合變了 log 會 `Warn` 提醒你）。
 - **`channels` 過濾器吃 alias**（`poll` 的 `channels` 參數）：ID、Discord 實名、我們的 alias 都認（大小寫不拘，`#` 與 `channel:` 前綴兩邊都剝）。這條是 2026-11-19 的 live 教訓——頻道的 Discord 實名跟我們的 alias 不同名時，舊實作會**無聲擋掉全部**，看起來像沒人說話。
+- **`read action=channels` 的 row 現在也帶 `alias`**（2026-11-28）：讓模型能把「它看到的頻道」對回「它 `send` 用的那個名字」，不用兩邊猜。只有被 routing rule 收養的頻道才有這個欄位（`name` 是 Discord 的實名，兩者常常不同）。
 - **自訂 emoji 的佔位碼**：`<:name:img@N>`，`N` 就是這個 response 裡附件的 `content_index` ⇒ 句子裡的碼和圖不會變成兩個對不上的地址。佔位是**附加**不是覆蓋，所以有 content 時它與真文字共存。
 - **自家的訊息永不進 queue**（`send` 已經把答案交給呼叫者了），所以 `poll` 不會自我回音；要看自己講過的要 `history` ＋ `include_bots:true`。
 - **讀取失敗不會借用送出側的詞**：`no_access`／`unknown_channel`／`cancelled` 這些在讀取路徑上說的是讀，不會對你說「我們試著發」。
@@ -151,7 +162,7 @@ go test -race ./...                          # CI 的 ubuntu job 跑這個
 - 不需要 token 的東西全部是單測：REST 用 `discord.ReadHooks` 腳本化、gateway 用注入的假 poster ＋ 假時鐘。
 - `--selftest` **也不碰網路**：它只驗證設定（含 routing、file roots、旗標互斥），印出工具清單與狀態面板就退出；gateway 在 selftest 裡**從來不啟動**，所以輸出永遠是「no gateway connection was attempted」，`gateway` 那欄讀作 `down` 是預期的。
 - 輸出欄位是**契約**：`poll`／`status`／read row 各有 key 集合測試釘住，要新增欄位先過 DESIGN §3 那三道閘。
-- **回給模型的字串一律英文**（工具描述、envelope 值、`notes`）；中文留在程式註解與 docs。這條由 `internal/tools/language_test.go` 釘住：掃本套件所有非測試檔的字串字面量，冒出 Han 字元就 fail。
+- **回給模型的字串一律英文**（工具描述、envelope 值、`notes`）。這條由 `internal/tools/language_test.go` 釘住：掃本套件所有非測試檔的字串字面量，冒出 Han 字元就 fail。⚠ **程式註解也一律英文**（2026-11-28 user 裁）：中文只留在 docs／`_state` 的散文與**測試的值**（假訊息內容，或註解中引用的 Discord 實名如 `一般`）；單測不掃註解 ⇒ 這條靠人工守。
 
 ## 還沒做／已知限制
 

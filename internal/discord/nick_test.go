@@ -153,8 +153,9 @@ func TestHistoryDedupesAFailingLookupPerPage(t *testing.T) {
 		t.Errorf("member fetches = %d, want one per DISTINCT author (%v)", calls, authorOf)
 	}
 	// A failed lookup must not rewrite anything -- and "anything" is per author:
-	// m1/m2 are u1 (全域名), m3 is u2 (另一人). Asserting one literal name for the
-	// whole page would only prove the page had a single author.
+	// m1/m2 are u1 (whose fixture name is the literal "全域名"), m3 is u2 ("另一人").
+	// Asserting one literal name for the whole page would only prove the page had a
+	// single author.
 	want := map[string]string{"u1": "全域名", "u2": "另一人"}
 	for _, ev := range evs {
 		if ev.Author.Name != want[ev.Author.ID] {

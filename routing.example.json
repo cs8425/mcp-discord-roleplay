@@ -2,11 +2,11 @@
   "agents": [
     {
       "id": "default",
-      "targets": ["boss", "ami", "log", "dms"]
+      "targets": ["boss", "ami", "log", "feed", "dms"]
     },
     {
       "id": "scribe",
-      "targets": [{ "alias": "dms", "write": true }]
+      "targets": [{ "alias": "dms", "write": true }, { "alias": "feed", "bots": false }]
     }
   ],
   "targets": [
@@ -32,6 +32,15 @@
       "write": false
     },
     {
+      "alias": "feed",
+      "id": "channel:444555666777888999",
+      "name": "#ci-feed (bots/webhooks are off everywhere by default; this is the channel where non-humans talk)",
+      "read": true,
+      "write": false,
+      "bots": true,
+      "webhooks": true
+    },
+    {
       "alias": "dms",
       "id": "dm:*",
       "name": "any DM (read-only by default; only scribe overrides to write)",
@@ -39,7 +48,11 @@
       "write": false
     }
   ],
-  "allow_channels": ["boss", "ami", "log", "dms"],
+  "allow_channels": ["boss", "ami", "log", "feed", "dms"],
   "deny_channels": [],
-  "unknown_channel": "ignore"
+  "unknown_channel": "ignore",
+  "settings": {
+    "poll_settle_ms": 1200,
+    "poll_max_bytes": 16384
+  }
 }

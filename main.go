@@ -138,6 +138,20 @@ func run(args []string) int {
 	logger.Info("tools registered", "count", len(reg.List()),
 		"names", toolNames(reg), "agent", cfg.AgentID)
 
+	// routing.json speaks two things the running process has to agree on: the table
+	// (already built into rt) and the settings block, which is applied here so the
+	// numbers are settled once at startup and only ever changed by the watcher.
+	deps.SetTuning(cfg.Tuning(cfg.Routing.Settings))
+	// The watcher lets the operator edit that file while the agent is talking.
+	// --routing-reload=0 leaves it off, and the server then means what it always
+	// meant: edit the file, restart.
+	if cfg.RoutingReload > 0 {
+		go newReloader(cfg, rt, deps, cl, logger).run(ctx, shutting)
+		logger.Info("routing file watcher on",
+			"path", cfg.RoutingFile, "every", cfg.RoutingReload.String(),
+			"restart_still_needed", "token, transport, tool prefix, bus capacity, send limiter, media roots and caps, log, intents")
+	}
+
 	srv := &mcp.Server{
 		Name:         config.Module,
 		Version:      version,

@@ -134,6 +134,13 @@ type Config struct {
 	PollMaxWait     int // seconds
 	PollDefaultWait int // seconds
 	PollJitterPct   int // added to the timeout only
+	// PollSettleMS is the follow-up window: once a poll has found messages, it waits
+	// this many ms more and answers whatever arrived in between together, because the
+	// second sentence of a thought tends to land right after the first and an agent
+	// holding only the first replies to half a thought. One window, never re-armed, so
+	// the extra latency is bounded by this number and by the caller's own max_wait.
+	// 0 turns it off. See --poll-settle-ms.
+	PollSettleMS int
 
 	// --- bus / state ----------------------------------------------------------
 	BusCapacity  int
@@ -227,6 +234,12 @@ type Config struct {
 
 	Routing *Routing // parsed (never nil after Load)
 
+	// RoutingReload is how often the routing file is re-read for changes; 0 means
+	// startup only. The watcher swaps the routing table and the settings block, so
+	// the whole channel map can be rewired while the agent is talking (see
+	// docs/DESIGN.md §5.6 for what still needs a restart).
+	RoutingReload time.Duration
+
 	// raw flag values kept private so the public surface stays tidy
 	mImage, mAudio, mVideo, mOther string
 	mSticker                       string
@@ -282,6 +295,7 @@ func Load(args []string) (*Config, error) {
 	fs.IntVar(&c.PollMaxWait, "poll-max-wait", 1200, "largest max_wait (seconds) a poll may request")
 	fs.IntVar(&c.PollDefaultWait, "poll-default-wait", 45, "max_wait used when the caller omits it")
 	fs.IntVar(&c.PollJitterPct, "poll-jitter-pct", 15, "percent jitter added to the poll deadline only")
+	fs.IntVar(&c.PollSettleMS, "poll-settle-ms", 1200, "once a poll has messages, wait this many ms more and answer the follow-ups that landed in between together (0 = answer immediately)")
 
 	fs.IntVar(&c.BusCapacity, "bus-capacity", 2000, "per-agent in-memory queue size (messages); the oldest is dropped when full")
 	fs.IntVar(&c.PollMaxBytes, "poll-max-bytes", DefaultPollMaxBytes, "budget for one poll, counted in the bytes of message text only (not JSON); -1 removes the cap")
@@ -331,6 +345,7 @@ func Load(args []string) (*Config, error) {
 
 	fs.StringVar(&c.EnvFile, "env-file", ".env", "dotenv file to load (silently skipped when absent)")
 	fs.StringVar(&c.RoutingFile, "config", "routing.json", "routing file (silently skipped when absent)")
+	fs.DurationVar(&c.RoutingReload, "routing-reload", 5*time.Second, "re-read the routing file this often so channel maps and settings can be edited without a restart (0 = read it once at startup)")
 
 	fs.BoolVar(&c.DryRun, "dry-run", false, "resolve everything and log sends instead of performing them")
 	fs.StringVar(&c.LogLevel, "log-level", "info", "debug|info|warn|error")
@@ -566,6 +581,14 @@ func (c *Config) finalize() error {
 	}
 	if c.PollJitterPct < 0 || c.PollJitterPct > 50 {
 		return fmt.Errorf("--poll-jitter-pct must be within [0,50], got %d", c.PollJitterPct)
+	}
+	if c.PollSettleMS < 0 || c.PollSettleMS > 60000 {
+		return fmt.Errorf("--poll-settle-ms must be within [0,60000], got %d", c.PollSettleMS)
+	}
+	// A watcher faster than a second is a disk poll nobody needs, and one with a
+	// negative interval would never fire at all.
+	if c.RoutingReload < 0 || (c.RoutingReload > 0 && c.RoutingReload < time.Second) {
+		return fmt.Errorf("--routing-reload must be 0 (read the file once) or at least 1s, got %s", c.RoutingReload)
 	}
 	if c.BusCapacity < 10 {
 		return fmt.Errorf("--bus-capacity must be >= 10, got %d", c.BusCapacity)
@@ -963,6 +986,7 @@ func (c *Config) Audit() map[string]any {
 		"poll": map[string]any{
 			"min_wait_s": c.PollMinWait, "max_wait_s": c.PollMaxWait,
 			"default_wait_s": c.PollDefaultWait, "jitter_pct": c.PollJitterPct,
+			"settle_ms": c.PollSettleMS,
 		},
 		"bus_capacity":    c.BusCapacity,
 		"poll_max_bytes":  c.PollMaxBytes,
@@ -993,6 +1017,7 @@ func (c *Config) Audit() map[string]any {
 		},
 		"routing_file":   c.RoutingFile,
 		"routing_loaded": c.RoutingLoaded,
+		"routing_reload": c.RoutingReload.String(),
 		"env_file":       c.EnvFile,
 		"env_loaded":     c.EnvLoaded,
 		"loaded_env":     c.LoadedEnvKeys,

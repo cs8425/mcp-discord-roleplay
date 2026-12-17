@@ -31,31 +31,47 @@ const (
 // Read/Write are the DEFAULTS for every agent that references this target; an
 // agent may override either one in its own targets[] entry (see Ref). They
 // default to true when nil so a minimal routing file works without ceremony.
+//
+// Bots/Webhooks are the other kind of default: they are OFF unless a target asks
+// for them, because bot chatter is noise by trade. `bots` is another bot app
+// talking; `webhooks` is a webhook post (whose display name is whatever whoever
+// created the hook chose). A channel that exists to be read -- a CI feed, another
+// agent's output -- turns its one on, and every other channel stays quiet.
 type Target struct {
-	Alias string `json:"alias"`
-	ID    string `json:"id"`
-	Agent string `json:"agent,omitempty"`
-	Read  *bool  `json:"read,omitempty"`
-	Write *bool  `json:"write,omitempty"`
-	Name  string `json:"name,omitempty"`
+	Alias    string `json:"alias"`
+	ID       string `json:"id"`
+	Agent    string `json:"agent,omitempty"`
+	Read     *bool  `json:"read,omitempty"`
+	Write    *bool  `json:"write,omitempty"`
+	Bots     *bool  `json:"bots,omitempty"`
+	Webhooks *bool  `json:"webhooks,omitempty"`
+	Name     string `json:"name,omitempty"`
 }
 
 // Allowed reports whether the pointer flag is true (unset = allowed).
 func (t *Target) Allowed(p *bool) bool { return p == nil || *p }
 
+// Enabled is Allowed's opposite for the gates that default to OFF: unset means
+// this target never asked for bot or webhook traffic.
+func (t *Target) Enabled(p *bool) bool { return p != nil && *p }
+
 // Ref is one entry of agents[].targets. It is written either as a bare alias
 // string (inherit the target's read/write defaults) or as an object naming the
 // alias plus the permissions this agent gets:
 //
-//	"targets": ["boss", { "alias": "dms", "write": true }]
+//	"targets": ["boss", { "alias": "dms", "write": true, "bots": false }]
 //
 // Overrides may LOOSEN as well as tighten: the usual shape is a wildcard target
 // that is read-only for everyone with one agent allowed to answer, so a target
-// default of write:false must not be a hard ceiling.
+// default of write:false must not be a hard ceiling. The same holds for the bot
+// gates, which is what makes "everybody reads this feed as humans only, this one
+// agent also reads its bots" a two-line file.
 type Ref struct {
-	Alias string
-	Read  *bool
-	Write *bool
+	Alias    string
+	Read     *bool
+	Write    *bool
+	Bots     *bool
+	Webhooks *bool
 }
 
 // UnmarshalJSON accepts both spellings.
@@ -65,32 +81,37 @@ func (r *Ref) UnmarshalJSON(b []byte) error {
 		r.Alias = strings.TrimSpace(s)
 		return nil
 	}
-	var obj struct {
-		Alias string `json:"alias"`
-		Read  *bool  `json:"read,omitempty"`
-		Write *bool  `json:"write,omitempty"`
-	}
+	obj := struct {
+		Alias    string `json:"alias"`
+		Bots     *bool  `json:"bots,omitempty"`
+		Read     *bool  `json:"read,omitempty"`
+		Webhooks *bool  `json:"webhooks,omitempty"`
+		Write    *bool  `json:"write,omitempty"`
+	}{}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&obj); err != nil {
-		return fmt.Errorf("target reference %s must be an alias string or {alias,read,write}: %w", string(b), err)
+		return fmt.Errorf("target reference %s must be an alias string or {alias,bots,read,webhooks,write}: %w", string(b), err)
 	}
 	r.Alias = strings.TrimSpace(obj.Alias)
 	r.Read, r.Write = obj.Read, obj.Write
+	r.Bots, r.Webhooks = obj.Bots, obj.Webhooks
 	return nil
 }
 
 // MarshalJSON keeps round-tripping cheap for tests and dumps: a plain alias
 // stays a plain string.
 func (r Ref) MarshalJSON() ([]byte, error) {
-	if r.Read == nil && r.Write == nil {
+	if r.Read == nil && r.Write == nil && r.Bots == nil && r.Webhooks == nil {
 		return json.Marshal(r.Alias)
 	}
 	return json.Marshal(struct {
-		Alias string `json:"alias"`
-		Read  *bool  `json:"read,omitempty"`
-		Write *bool  `json:"write,omitempty"`
-	}{r.Alias, r.Read, r.Write})
+		Alias    string `json:"alias"`
+		Bots     *bool  `json:"bots,omitempty"`
+		Read     *bool  `json:"read,omitempty"`
+		Webhooks *bool  `json:"webhooks,omitempty"`
+		Write    *bool  `json:"write,omitempty"`
+	}{r.Alias, r.Bots, r.Read, r.Webhooks, r.Write})
 }
 
 // Agent is one MCP client identity in routing.json. Once the file declares any
@@ -112,6 +133,11 @@ type Routing struct {
 	AllowChannels  []string `json:"allow_channels,omitempty"`
 	DenyChannels   []string `json:"deny_channels,omitempty"`
 	UnknownChannel string   `json:"unknown_channel,omitempty"`
+
+	// Settings is the optional block of runtime knobs that may be edited while the
+	// server is up. It lives in this file because this is the file people keep
+	// open when they rewire channels; see Settings.
+	Settings *Settings `json:"settings,omitempty"`
 }
 
 // Empty reports whether the routing file carries any information.
@@ -225,7 +251,103 @@ func (r *Routing) validate() error {
 			}
 		}
 	}
+	if err := r.Settings.validate(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// Settings is the hot-reloadable subset of the configuration, spelled inside
+// routing.json:
+//
+//	"settings": { "poll_settle_ms": 800, "poll_max_bytes": 8192 }
+//
+// Every key here is a number the running code reads per call, which is what makes
+// it safe to change without a restart: nothing in this block is baked into a
+// goroutine, a queue's capacity, an HTTP client, the tool list or the transport.
+// Values are absolute and the block is sparse — a key that is absent keeps
+// whatever --flag or MCPDR_<FLAG> decided at startup, so it never has to restate
+// the configuration, only the parts being turned while watching the agent work.
+//
+// An unknown key inside the block is an error (the whole file is parsed with
+// DisallowUnknownFields), so "settle_ms" misspelled is refused rather than
+// silently ignored, and a refused file leaves the previous settings in force.
+type Settings struct {
+	PollSettleMS     *int `json:"poll_settle_ms,omitempty"`
+	PollMaxBytes     *int `json:"poll_max_bytes,omitempty"`
+	ReplyMaxBytes    *int `json:"reply_max_bytes,omitempty"`
+	HistoryMaxBytes  *int `json:"history_max_bytes,omitempty"`
+	ChannelsMaxBytes *int `json:"channels_max_bytes,omitempty"`
+}
+
+// validate range-checks the block with the bounds the equivalent flags use, so a
+// live edit cannot produce a poll that silently answers with a zero-byte budget.
+func (s *Settings) validate() error {
+	if s == nil {
+		return nil
+	}
+	if s.PollSettleMS != nil && (*s.PollSettleMS < 0 || *s.PollSettleMS > 60000) {
+		return fmt.Errorf("settings.poll_settle_ms must be within [0,60000], got %d", *s.PollSettleMS)
+	}
+	if s.PollMaxBytes != nil && *s.PollMaxBytes == 0 {
+		return fmt.Errorf("settings.poll_max_bytes must not be 0 (-1 = no cap)")
+	}
+	for _, which := range []struct {
+		name string
+		v    *int
+	}{
+		{"reply_max_bytes", s.ReplyMaxBytes},
+		{"history_max_bytes", s.HistoryMaxBytes},
+		{"channels_max_bytes", s.ChannelsMaxBytes},
+	} {
+		if which.v != nil && *which.v < -1 {
+			return fmt.Errorf("settings.%s must be >= 0, or -1 for no cap, got %d", which.name, *which.v)
+		}
+	}
+	return nil
+}
+
+// Tuning is the effective value of every knob Settings may override: the startup
+// configuration with the block applied on top. It is handed out as a plain value
+// and the tools keep it behind an atomic pointer, so a reload never writes a field
+// that some in-flight poll is already reading.
+type Tuning struct {
+	PollSettleMS     int
+	PollMaxBytes     int
+	ReplyMaxBytes    int
+	HistoryMaxBytes  int
+	ChannelsMaxBytes int
+}
+
+// Tuning snapshots what is in force for this configuration, with s (possibly nil)
+// applied on top.
+func (c *Config) Tuning(s *Settings) Tuning {
+	t := Tuning{
+		PollSettleMS:     c.PollSettleMS,
+		PollMaxBytes:     c.PollMaxBytes,
+		ReplyMaxBytes:    c.ReplyMaxBytes,
+		HistoryMaxBytes:  c.HistoryMaxBytes,
+		ChannelsMaxBytes: c.ChannelsMaxBytes,
+	}
+	if s == nil {
+		return t
+	}
+	if s.PollSettleMS != nil {
+		t.PollSettleMS = *s.PollSettleMS
+	}
+	if s.PollMaxBytes != nil {
+		t.PollMaxBytes = *s.PollMaxBytes
+	}
+	if s.ReplyMaxBytes != nil {
+		t.ReplyMaxBytes = *s.ReplyMaxBytes
+	}
+	if s.HistoryMaxBytes != nil {
+		t.HistoryMaxBytes = *s.HistoryMaxBytes
+	}
+	if s.ChannelsMaxBytes != nil {
+		t.ChannelsMaxBytes = *s.ChannelsMaxBytes
+	}
+	return t
 }
 
 // CanonicalTarget joins a kind and an id into the form used everywhere else

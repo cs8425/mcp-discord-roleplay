@@ -58,10 +58,14 @@ const (
 // Grant is one agent's effective permission on one target: the target's
 // read/write defaults with that agent's own override applied. An override may
 // loosen as well as tighten, because the shape people actually want is a
-// read-only wildcard that exactly one agent is allowed to answer.
+// read-only wildcard that exactly one agent is allowed to answer. Bots/Webhooks
+// ride along for the same reason: a feed channel can be open to one agent's bots
+// and keep everyone else down to human speech.
 type Grant struct {
-	Read  bool
-	Write bool
+	Read     bool
+	Write    bool
+	Bots     bool
+	Webhooks bool
 }
 
 // Rule is one routing entry (or an ad-hoc rule derived from the allow-lists).
@@ -74,6 +78,8 @@ type Rule struct {
 	Agent    string `json:"agent,omitempty"`
 	Read     bool   `json:"read"`
 	Write    bool   `json:"write"`
+	Bots     bool   `json:"bots,omitempty"`     // deliver other bots' messages here
+	Webhooks bool   `json:"webhooks,omitempty"` // deliver webhook posts here
 	Wildcard bool   `json:"wildcard,omitempty"` // ID == "*": claims what exact rules miss
 	Source   string `json:"source"`             // routing | ad-hoc | self
 }
@@ -140,6 +146,8 @@ func New(cfg *config.Config) (*Router, error) {
 				Agent:    t.Agent,
 				Read:     t.Allowed(t.Read),
 				Write:    t.Allowed(t.Write),
+				Bots:     t.Enabled(t.Bots),
+				Webhooks: t.Enabled(t.Webhooks),
 				Wildcard: config.IsWildcard(id),
 				Source:   "routing",
 			}
@@ -166,12 +174,18 @@ func New(cfg *config.Config) (*Router, error) {
 				if !ok {
 					continue // routing.validate already rejects this
 				}
-				g := Grant{Read: ru.Read, Write: ru.Write}
+				g := Grant{Read: ru.Read, Write: ru.Write, Bots: ru.Bots, Webhooks: ru.Webhooks}
 				if ref.Read != nil {
 					g.Read = *ref.Read
 				}
 				if ref.Write != nil {
 					g.Write = *ref.Write
+				}
+				if ref.Bots != nil {
+					g.Bots = *ref.Bots
+				}
+				if ref.Webhooks != nil {
+					g.Webhooks = *ref.Webhooks
 				}
 				set[ru.Target] = ru
 				grants[ru.Target] = g
@@ -692,6 +706,7 @@ func (rt *Router) Targets(p Principal) []*Rule {
 		}
 		c := *ru
 		c.Read, c.Write = g.Read, g.Write
+		c.Bots, c.Webhooks = g.Bots, g.Webhooks
 		out = append(out, &c)
 	}
 	return out
@@ -705,6 +720,7 @@ func (rt *Router) Summary(p Principal) map[string]any {
 		list = append(list, map[string]any{
 			"alias": ru.Alias, "target": ru.Target,
 			"read": ru.Read, "write": ru.Write,
+			"bots": ru.Bots, "webhooks": ru.Webhooks,
 			"name": ru.Name, "agent": ru.Agent, "source": ru.Source,
 		})
 	}
@@ -740,7 +756,17 @@ func (rt *Router) grantFor(agentID string, ru *Rule) Grant {
 	if g, ok := rt.agentGrants[agentID][ru.Target]; ok {
 		return g
 	}
-	return Grant{Read: ru.Read, Write: ru.Write}
+	return Grant{Read: ru.Read, Write: ru.Write, Bots: ru.Bots, Webhooks: ru.Webhooks}
+}
+
+// GrantFor is the public form of grantFor: the effective bits one agent holds on
+// one rule, read/write plus the bot/webhook gates. The poll loop asks it which
+// non-human speech this caller may see in this channel.
+func (rt *Router) GrantFor(p Principal, ru *Rule) Grant {
+	if ru == nil {
+		return Grant{}
+	}
+	return rt.grantFor(p.AgentID, ru)
 }
 
 // MayRead is the public form of the effective read bit for one agent: the
@@ -756,6 +782,7 @@ func (rt *Router) concrete(p Principal, ru *Rule, ref string) *Rule {
 	out := *ru
 	g := rt.grantFor(p.AgentID, ru)
 	out.Read, out.Write = g.Read, g.Write
+	out.Bots, out.Webhooks = g.Bots, g.Webhooks
 	if kind, id, err := config.NormalizeTargetID(ref); err == nil && kind == ru.Kind && id != ru.ID {
 		out.ID = id
 		out.Target = config.CanonicalTarget(kind, id)

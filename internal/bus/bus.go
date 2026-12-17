@@ -18,7 +18,9 @@
 // slices) after Push: a write done while rendering one agent's poll would be
 // visible to every other agent and to later polls. Anything a caller computes
 // about an event (for example how a media attachment was rendered) belongs in
-// the caller's own output struct, never back on the event.
+// the caller's own output struct, never back on the event. The one exception is
+// Queue.Patch, which answers a Discord edit by putting a COPY of a stored slot
+// back in its place under the queue's own lock — it never writes on the original.
 package bus
 
 import (
@@ -60,13 +62,20 @@ const (
 	OriginSticker = "sticker"
 )
 
-// Author is the normalized sender.
+// Author is the normalized sender. Bot and Webhook are kept apart because they
+// are two different facts about who talked: `bot` is Discord's own flag on the
+// user object, `webhook` says the message came in through a webhook (which may
+// carry an author whose bot flag Discord never set). Both mean "not a human", so
+// every filter that turns bots away asks for either one; they are reported
+// separately only because a webhook's name is chosen by whoever made the hook, so
+// a caller that reads bot chatter wants to know which kind of noise it is.
 type Author struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Tag  string `json:"tag,omitempty"`
-	Bot  bool   `json:"bot,omitempty"`
-	Self bool   `json:"self,omitempty"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Tag     string `json:"tag,omitempty"`
+	Bot     bool   `json:"bot,omitempty"`
+	Webhook bool   `json:"webhook,omitempty"`
+	Self    bool   `json:"self,omitempty"`
 }
 
 // Attachment is a normalized file attached to a message. It carries metadata
@@ -339,6 +348,41 @@ func (q *Queue) RequeueFront(evs []*Event) {
 		all = all[drop:]
 	}
 	q.rewriteLocked(all)
+}
+
+// Patch rewrites every stored event whose message id matches (and whose channel
+// id matches too, when both name one), reporting how many slots it changed. It
+// does not touch the event it finds: it writes a shallow copy with mutate applied
+// and puts that in the slot, because Fanout stores the SAME pointer in several
+// agents' queues -- a gateway goroutine patching an edit must not rewrite what
+// another agent's poll is reading under its own lock. So a caller replaces
+// slice-valued fields wholesale (attachments, embeds) and never mutates an
+// element in place. An event a poll has already taken is out of the ring and is
+// therefore not patched: the answer in flight carries the words as they were when
+// it was taken (which is exactly why poll has a settle window).
+func (q *Queue) Patch(channelID, messageID string, mutate func(*Event)) int {
+	if q == nil || messageID == "" || mutate == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	start := (q.next - q.size + q.cap) % q.cap // same window atLocked walks
+	for i := 0; i < q.size; i++ {
+		slot := (start + i) % q.cap
+		e := q.ring[slot]
+		if e == nil || e.MessageID != messageID {
+			continue
+		}
+		if channelID != "" && e.ChannelID != "" && e.ChannelID != channelID {
+			continue
+		}
+		c := *e
+		mutate(&c)
+		q.ring[slot] = &c
+		n++
+	}
+	return n
 }
 
 // Latest returns up to limit events passing f (nil f = all), newest first. It

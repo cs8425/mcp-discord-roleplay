@@ -163,7 +163,7 @@ func (d *Deps) handleHistory(ctx context.Context, call *mcp.Call) (*mcp.ToolResu
 	if d.DC == nil {
 		return errResult(discord.CodeNotConnected, "this build has no Discord client, so history cannot be read", nil), nil
 	}
-	if d.Router == nil {
+	if !d.hasRouter() {
 		return errResult("no_routing", "this build has no routing table, so a target cannot be resolved", nil), nil
 	}
 	p := d.principal(ctx)
@@ -203,14 +203,14 @@ func (d *Deps) handleHistory(ctx context.Context, call *mcp.Call) (*mcp.ToolResu
 		if ev == nil {
 			continue
 		}
-		if !includeBots && ev.Author.Bot {
+		if !includeBots && (ev.Author.Bot || ev.Author.Webhook) {
 			bots++
 			continue
 		}
 		kept = append(kept, ev)
 	}
 	if bots > 0 {
-		notes = append(notes, "skipped "+strconv.Itoa(bots)+" bot message(s), this server included; pass include_bots:true to get them.")
+		notes = append(notes, "skipped "+strconv.Itoa(bots)+" bot/webhook message(s), this server included; pass include_bots:true to get them.")
 	}
 	if len(kept) == 0 {
 		notes = append(notes, "no messages read in this channel within the range you asked for.")
@@ -327,7 +327,7 @@ func (d *Deps) routeRead(p router.Principal, ref string) (*router.Rule, string) 
 		}
 		r = last
 	}
-	return d.Router.ReadTarget(p, r)
+	return d.route().ReadTarget(p, r)
 }
 
 // readHint is targetHint with the read tools' vocabulary: their parameter is
@@ -340,20 +340,15 @@ func (d *Deps) readHint(reason string) string {
 	return d.targetHint(reason)
 }
 
-// historyCap and channelsCap read the two byte budgets, tolerating a Deps built
-// without a config (unit tests) by falling back to the documented default.
+// historyCap and channelsCap read the two byte budgets through the live tuning,
+// which for a Deps built without a config (unit tests) is the zero value — the
+// same documented default the old nil check fell back to.
 func (d *Deps) historyCap() int {
-	if d.Cfg == nil {
-		return readBudget(0)
-	}
-	return readBudget(d.Cfg.HistoryMaxBytes)
+	return readBudget(d.Tune().HistoryMaxBytes)
 }
 
 func (d *Deps) channelsCap() int {
-	if d.Cfg == nil {
-		return readBudget(0)
-	}
-	return readBudget(d.Cfg.ChannelsMaxBytes)
+	return readBudget(d.Tune().ChannelsMaxBytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +412,7 @@ func (d *Deps) handleGet(ctx context.Context, call *mcp.Call) (*mcp.ToolResult, 
 	if d.DC == nil {
 		return errResult(discord.CodeNotConnected, "this build has no Discord client, so a message cannot be read", nil), nil
 	}
-	if d.Router == nil {
+	if !d.hasRouter() {
 		return errResult("no_routing", "this build has no routing table, so a target cannot be resolved", nil), nil
 	}
 	mode := strings.ToLower(strings.TrimSpace(a.Media))
@@ -496,6 +491,7 @@ func channelsTool(prefix string) *mcp.Tool {
 			ToolName(prefix, "send") + " may write to it, so the answer keeps the two blocks apart: guilds[] from Discord, routing{} from our own configuration (the aliases you can actually address, and which of them are read_only). " +
 			"guild narrows to one guild by id or by name (case insensitive); type filters channels by kind and takes the words the answer uses (text, voice, category, news, thread, forum, stage, dm, ...). " +
 			"Direct messages are not in the Discord half: v0.29.0 has no wrapper for that endpoint, and which DMs matter here is a routing question, so they appear in routing{} instead. " +
+			"A channel row carries alias when routing.json owns that channel id: that alias is what " + ToolName(prefix, "send") + " takes and what " + ToolName(prefix, "poll") + " prints as target; a row without one is visible but has no address of its own, so use its id or add it to routing.json. " +
 			"Threads are not listed either (they are per-channel state, not a directory), and a guild we could not list comes back with no channels and a note. " +
 			"If the answer is bigger than --channels-max-bytes, channels are dropped from the tail and a note says so: narrow with guild or type.",
 		InputSchema: mcp.Schema{
@@ -516,9 +512,10 @@ func channelsTool(prefix string) *mcp.Tool {
 }
 
 type channelWire struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
-	Type string `json:"type,omitempty"`
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	Alias string `json:"alias,omitempty"`
+	Type  string `json:"type,omitempty"`
 }
 
 type guildWire struct {
@@ -584,7 +581,17 @@ func (d *Deps) handleChannels(ctx context.Context, call *mcp.Call) (*mcp.ToolRes
 			if wantType != "" && ch.Type != wantType {
 				continue
 			}
-			gw.Channels = append(gw.Channels, channelWire{ID: ch.ID, Name: ch.Name, Type: ch.Type})
+			row := channelWire{ID: ch.ID, Name: ch.Name, Type: ch.Type}
+			// The alias is what the caller can actually address: without it the
+			// answer names a channel only in Discord's words, and "send this to 一般"
+			// has nothing to grab. Exact rules only -- a wildcard alias ("channel:*")
+			// is not an address for this particular channel, so it is not printed here.
+			if rt := d.route(); rt != nil {
+				if ru := rt.RuleForChannel(ch.ID); ru != nil {
+					row.Alias = ru.Alias
+				}
+			}
+			gw.Channels = append(gw.Channels, row)
 			total++
 		}
 		if len(g.Channels) == 0 {
@@ -597,7 +604,7 @@ func (d *Deps) handleChannels(ctx context.Context, call *mcp.Call) (*mcp.ToolRes
 	}
 
 	env := channelsWire{Guilds: rows, Notes: notes}
-	if d.Router != nil {
+	if d.route() != nil {
 		writable, readOnly := d.targetAliases(d.principal(ctx))
 		env.Routing = &routingWire{Targets: writable, ReadOnly: readOnly}
 	}
