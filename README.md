@@ -107,7 +107,7 @@ go build -o mcp-discord-roleplay .
 | `--agent` | `default` | queue ＋ ACL 的名稱空間 |
 | `--tool-prefix` | 空 | 接進自己會命名空間的 client 時常要 `dc_` |
 | `--config` | `routing.json` | 缺檔靜默跳過；**內容可熱更**（見下）|
-| `--routing-reload` | `5s` | 每這麼久 hash 一次 `--config` 的內容，變了就不重啟換掉整張路由表＋`settings`；`0`＝關掉；`<1s` 報錯 |
+| `--routing-reload` | `5s` | 每這麼久 `stat` 一次 `--config`（**mtime＋size**），有動才讀內容比 sha256；變了就不重啟換掉整張路由表＋`settings`；`0`＝關掉；`<1s` 報錯 |
 | `--env-file` | `.env` | 缺檔靜默跳過；`LoadDotEnv` 走 `os.Setenv` 且**不覆蓋**既有環境 |
 | `--transport` | `stdio` | `http` 還沒做（`--http-addr` 先佔位） |
 | `--no-message-content` | false | 見上一節：只管 IDENTIFY，不管 content 有無 |
@@ -116,8 +116,8 @@ go build -o mcp-discord-roleplay .
 | `--poll-max-bytes` | `16384` | 一次 poll 的預算，**只算 `text` 與引用的 byte**（保險絲不是計費器）；`-1` 不設限 |
 | `--poll-settle-ms` | `1200` | 已經收到訊息後**再多等這幾 ms**，把「補一句」收進同一批（見下）；`0`＝收到就答；可在 routing.json 的 `settings` 熱更 |
 | `--reply-max-bytes` | `80` | 一則回覆裡「對方講的那句」開頭幾個 byte 上線；`0`＝只給作者與 id，`-1`＝不裁（見 DESIGN §4.6）|
-| `--bus-capacity` | `2000` | per-agent 佇列；滿了丢最舊的，`status` 的 `dropped` 會漲 |
-| `--history-max-bytes`／`--channels-max-bytes` | `4000`／`4000` | 整個 response 的額度；超過從**最舊**那端丢＋註記。LLM 不能自己調 |
+| `--bus-capacity` | `2000` | per-agent 佇列；滿了丟最舊的，`status` 的 `dropped` 會漲 |
+| `--history-max-bytes`／`--channels-max-bytes` | `4000`／`4000` | 整個 response 的額度；超過從**最舊**那端丟＋註記。LLM 不能自己調 |
 | `--read-timeout` | `10s` | 讀取側單次 REST 截止；讀取路徑**關掉** discordgo 的 429 自動重睡 |
 | `--media-image`／`--media-video`／`--media-other`／`--media-audio` | `inline`／`skip`／`skip`／`skip` | 進件附件三段政策 `inline\|save\|skip`；`--media-emoji`／`--media-sticker` 可各自覆寫 |
 | `--media-out`／`--local-path`／`--media-keep`／`--media-max-mb` | `mcpdr-media`／derive／`168h`／`512` | `save` 的落點、告訴 agent 那個盤從哪裡看、開機清多舊、LRU 上限 |
@@ -142,8 +142,8 @@ go build -o mcp-discord-roleplay .
 - **`poll` 會等你把話說完**（2026-11-28，`--poll-settle-ms` 預設 1200）：常見狀況是第一句才發、馬上補第二句，而模型已經拿著第一句去忙了。現在 poll 收到東西後會再多等一扇固定的窗，窗內的下一句**進同一批答案**（同一個 `target`）。三個邊界：一問只等一次（不會被忙碌頻道一路拖著）、自己撞到 `limit` 或 byte 額度就不等（下一呼本來就有東西）、窗長不會超過 `max_wait`。不想等就設 `0`；實際等了多久只進 debug log 的 `settled_ms`，答案裡看不到。
 - **別人修錯字，我們跟著改**（2026-11-28）：`MESSAGE_UPDATE` 現在會把還躺在佇列裡的那則訊息**原地換掉**（copy-on-write），所以 settle 窗內的一次編輯，模型讀到的是改後的句子。payload 是 partial ⇒ 只合併有傳的欄位：`content` 沒帶就留舊句（不會抹成空字串）、附件只在非空時才換。代價講清楚：已經送出去的答案不在佇列上了，那段窗口內改的字追不回來；不需要新 intent，也不新增 `edited` 欄位。
 - **bot 與 webhook 的話：預設不收，按頻道開**（2026-11-28）：舊行為是全域 `ignore_bots:true`，但「只有那個頻道是 feed」這件事沒地方講。現在 routing.json 的 target 有 `bots`／`webhooks` 兩欄（預設皆 off；CI 通知是 webhook、另一隻 agent 是 bot app，所以分開），`agents[].targets` 可用同兩欄**只對某隻 agent** 放寬或收緊。poll 的 `ignore_bots` 是**三態**：不給＝照 routing、`true`＝這一次全遮、`false`＝這一次全放行。對模型說話的詞不變（仍是 `waiting` 裡的 `bot`）。
-- **`poll` 一次只答一個頻道**（2026-11-22）：從佇列最老那則開始，把**同一頻道**的全收齊（照舊受 `limit`／`--poll-max-bytes` 節制），別的頻道的留給之後幾輪。答案頂層的 `target` 講的是這批訊息出自哪個對話（row 不再逐則帶 `target`／`dm`），而且可以直接餵回 `send`；沒有訊息的答案不帶 `target`。被留下的那些計進 `waiting` 的 `other_channel`，不丢不亂序。想自己選頻道就用現成的 `targets`，所以**沒有新旗標**。
-- **改 routing.json 不用重啟**（2026-11-28）：`--routing-reload`（預設 `5s`）每陣子比一次檔案**內容**的 hash，變了就換掉整張路由表與 `settings` 五個數字（`poll_settle_ms`／`poll_max_bytes`／`reply_max_bytes`／`history_max_bytes`／`channels_max_bytes`）；比的是內容不是 mtime，存兩次一樣的檔不會白重載。壞檔的處理是「log 一條 `Error` ＋ 沿用上一份好表」，同一份壞內容只抱怨一次。要重啟的仍是那幾樣：transport／`--tool-prefix`／token／`--bus-capacity`／send limiter／media root 與 cap／log／intents，以及**新增或移除 agent**（queue 是開機照 agent 清單建的；集合變了 log 會 `Warn` 提醒你）。
+- **`poll` 一次只答一個頻道**（2026-11-22）：從佇列最老那則開始，把**同一頻道**的全收齊（照舊受 `limit`／`--poll-max-bytes` 節制），別的頻道的留給之後幾輪。答案頂層的 `target` 講的是這批訊息出自哪個對話（row 不再逐則帶 `target`／`dm`），而且可以直接餵回 `send`；沒有訊息的答案不帶 `target`。被留下的那些計進 `waiting` 的 `other_channel`，不丟不亂序。想自己選頻道就用現成的 `targets`，所以**沒有新旗標**。
+- **改 routing.json 不用重啟**（2026-11-28）：`--routing-reload`（預設 `5s`）的檢查分**兩階段**——先 `stat` 比 **mtime＋size**（一個 syscall、不讀檔），任一有動才讀內容算 **sha256**，內容真變了才換掉整張路由表與 `settings` 五個數字（`poll_settle_ms`／`poll_max_bytes`／`reply_max_bytes`／`history_max_bytes`／`channels_max_bytes`）；比的是「不同」不是「較新」，所以編輯器再存一次、`touch`、CI 重拷同一份檔都不會白重載（代價：mtime 與 size 都沒變而內容變了會漏掉，真遇到 `touch routing.json` 即可——詳 `docs/DESIGN.md`）。壞檔的處理是「log 一條 `Error` ＋ 沿用上一份好表」，同一份壞內容只抱怨一次。要重啟的仍是那幾樣：transport／`--tool-prefix`／token／`--bus-capacity`／send limiter／media root 與 cap／log／intents，以及**新增或移除 agent**（queue 是開機照 agent 清單建的；集合變了 log 會 `Warn` 提醒你）。
 - **`channels` 過濾器吃 alias**（`poll` 的 `channels` 參數）：ID、Discord 實名、我們的 alias 都認（大小寫不拘，`#` 與 `channel:` 前綴兩邊都剝）。這條是 2026-11-19 的 live 教訓——頻道的 Discord 實名跟我們的 alias 不同名時，舊實作會**無聲擋掉全部**，看起來像沒人說話。
 - **`read action=channels` 的 row 現在也帶 `alias`**（2026-11-28）：讓模型能把「它看到的頻道」對回「它 `send` 用的那個名字」，不用兩邊猜。只有被 routing rule 收養的頻道才有這個欄位（`name` 是 Discord 的實名，兩者常常不同）。
 - **自訂 emoji 的佔位碼**：`<:name:img@N>`，`N` 就是這個 response 裡附件的 `content_index` ⇒ 句子裡的碼和圖不會變成兩個對不上的地址。佔位是**附加**不是覆蓋，所以有 content 時它與真文字共存。

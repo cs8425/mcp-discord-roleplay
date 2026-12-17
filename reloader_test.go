@@ -46,13 +46,9 @@ func TestReloaderSwapsTableAndSettings(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	r := newReloader(cfg, rt, deps, nil, log)
 
-	// The watcher starts with the file already digested, so an unchanged file costs
-	// one read and no words.
-	if sum, err := r.fingerprint(); err != nil {
-		t.Fatal(err)
-	} else {
-		r.seen = sum
-	}
+	// The watcher starts with the file already stamped and digested, so an unchanged
+	// file costs one stat and no words.
+	r.seed()
 	r.check()
 	if strings.Contains(buf.String(), "reloaded") {
 		t.Fatalf("an unchanged file was reloaded: %q", buf.String())
@@ -127,5 +123,45 @@ func TestReloaderOffDoesNotRun(t *testing.T) {
 	<-time.After(20 * time.Millisecond)
 	if strings.Contains(buf.String(), "routing") {
 		t.Fatalf("the disabled watcher had things to say: %q", buf.String())
+	}
+}
+
+// The two stages, told apart. A rewrite of the SAME text moves the stamp, so stage
+// one fires and it is stage two -- the digest -- that stops a reload; and the new
+// stamp is remembered, so the tick after that does not even read the file. A real
+// edit still has to get through, with the settings block that rides along with it.
+func TestReloaderIdenticalRewriteIsQuiet(t *testing.T) {
+	cfg, path, buf := watchRouting(t, `{"agents":[{"id":"default","targets":["room"]}],"targets":[{"alias":"room","id":"channel:7000000000000000001","read":true,"write":true}]}`)
+	rt, err := router.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := &tools.Deps{Cfg: cfg, Router: rt, StartedAt: time.Now()}
+	log := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	r := newReloader(cfg, rt, deps, nil, log)
+	r.seed()
+
+	later := time.Now().Add(2 * time.Second) // "different" is not "after": an older stamp counts too
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	r.check()
+	if buf.Len() != 0 {
+		t.Fatalf("an identical rewrite was treated as a change: %q", buf.String())
+	}
+	if !r.mtime.Equal(later) || r.size <= 0 {
+		t.Fatalf("the new stamp was not remembered (mtime=%s size=%d): the gate would re-read every tick", r.mtime, r.size)
+	}
+
+	body := `{"agents":[{"id":"default","targets":["room"]}],"targets":[{"alias":"room","id":"channel:7000000000000000001","read":true,"write":true}],"settings":{"poll_settle_ms":375}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.check()
+	if !strings.Contains(buf.String(), "routing reloaded") {
+		t.Fatalf("a real edit after an identical rewrite went unnoticed: %q", buf.String())
+	}
+	if got := deps.Tune().PollSettleMS; got != 375 {
+		t.Fatalf("settle_ms after that reload = %d, want 375", got)
 	}
 }
